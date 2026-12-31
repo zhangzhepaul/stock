@@ -60,6 +60,8 @@ OBS_BIG_ORDER_MIN = 200000.0   # 观察口径：单笔≥20万（与 L2_BIG 一�
 OBS_SLOT_MIN = 15              # 15 分钟窗口
 OBS_POST_SELL_DAYS = 3         # 卖出后再观察 N 个交易日
 OBS_LIANBAN_LOOKBACK = 12      # 连板高度回溯日线根数
+OBS_RECOVER_BUMP = 0.5         # 低点收回：现价涨幅须比会话最低涨幅高出至少 0.5 个百分点
+OBS_PULLBACK_DROP = 0.3        # 收回后再回落超过该幅度（百分点）视为回调窗
 BACKTEST_L2_PASS_FUND = 0.01   # 放行时占位主力净额（亿元），仅过 fund>0 门槛
 
 POSITION_PCT_ETF = 0.50     # 每次开仓：ETF 占总资产 50%
@@ -2622,6 +2624,7 @@ def pick_candidate_stock(cand, sectors, snaps, p, prev_closes):
     stocks = p.get("stocks") or {}
     etf_codes = set((p.get("etf") or {}).keys())
     crossed = []
+    relaxed = []
     for code in sec["codes"]:
         # 打股只买上证/深证/创业板；禁 688/北交所（ETF 不走本函数）
         if not tradable_for_buy(code, etf_codes):
@@ -2636,34 +2639,39 @@ def pick_candidate_stock(cand, sectors, snaps, p, prev_closes):
         fund, src = get_fund(code, snaps, p)
         today_r = amt_ratio(code, s)
         prev_r = (stocks.get(code) or {}).get("amt_ratio_prev")
-        if _buy_path_l2_relax():
+        relax = _buy_path_l2_relax()
+        l2_ok = (src in ("l2", "snapshot") and fund is not None and fund > 0
+                 and today_r is not None and prev_r is not None
+                 and prev_r <= 0 < today_r)
+        if l2_ok:
+            crossed.append({"code": code, "fund": fund, "ret": b["ret"],
+                            "today_r": today_r, "prev_r": prev_r,
+                            "delta": today_r - prev_r, "backtest_pick": False})
+        elif relax:
             if fund is None or fund <= 0:
                 fund = BACKTEST_L2_PASS_FUND
-                src = "backtest_pass"
-            if today_r is None:
-                today_r = 1.0
-            if prev_r is None:
-                prev_r = -1.0
-        elif src not in ("l2", "snapshot") or fund is None or fund <= 0:
+            _log_backtest_l2_pass("打股%s L2净额/净额比" % code)
+            relaxed.append({"code": code, "fund": fund, "ret": b["ret"],
+                            "today_r": today_r, "prev_r": prev_r,
+                            "delta": b["ret"], "backtest_pick": True})
+        else:
             continue
-        if today_r is None or prev_r is None:
-            continue
-        if not (prev_r <= 0 < today_r):
-            if not _buy_path_l2_relax():
-                continue
-            _log_backtest_l2_pass("打股%s净额比上穿" % code)
-        crossed.append({"code": code, "fund": fund, "ret": b["ret"],
-                        "today_r": today_r, "prev_r": prev_r,
-                        "delta": today_r - prev_r})
 
-    if not crossed:
+    pool = crossed if crossed else relaxed
+    if not pool:
         return None
-    crossed.sort(key=lambda x: -x["delta"])
-    best = crossed[0]
-    best["reason"] = ("板块 %s 内主力净额比上穿（昨%.1f%%→今%.1f%%，Δ%+.1f）、"
-                      "净流入%+.2f亿、当日%+.2f%%"
-                      % (cand["name"], best["prev_r"], best["today_r"],
-                         best["delta"], best["fund"], best["ret"]))
+    pool.sort(key=lambda x: (-x["delta"], -x["ret"]))
+    best = pool[0]
+    if best.get("backtest_pick"):
+        best["reason"] = (
+            "板块 %s｜回测无L2：按当日不跌且未涨停选取（涨幅%+.2f%%；"
+            "未核验净额比上穿与主力净流入）"
+            % (cand["name"], best["ret"]))
+    else:
+        best["reason"] = ("板块 %s 内主力净额比上穿（昨%.1f%%→今%.1f%%，Δ%+.1f）、"
+                          "净流入%+.2f亿、当日%+.2f%%"
+                          % (cand["name"], best["prev_r"], best["today_r"],
+                             best["delta"], best["fund"], best["ret"]))
     return best
 
 
@@ -3679,7 +3687,7 @@ def register_buy(code, kind, entry_px, sector=None, etf=None, simulated=False):
              % (code, kind, "·模拟" if simulated else "", sector or "未映射",
                 fnum(entry_px), STATE["positions"][code]["exit_date"] or "由交易日推算"))
     try:
-        obs_register_holding(code, sector=sector, manual=simulated)
+        obs_register_holding(code, sector=sector, manual=False)
     except Exception as e:
         log.info("[接回观察] 登记持仓失败：%s" % e)
 
@@ -4688,30 +4696,40 @@ def _obs_trade_dates():
     return [str(x).replace("-", "")[:8] for x in (p.get("trade_dates") or []) if x]
 
 
+def _obs_close_limit_up(pc, close_px, code, name=""):
+    """历史连板：仅收盘价封涨停（不用最高价触及）。"""
+    if not pc or not close_px:
+        return False
+    return is_limit_up(pc, close_px, close_px, code, name)
+
+
 def _obs_lianban_height(code, name=""):
-    """连板高度：含当日若涨停。炸板回封且仍涨停计入（用现价/最高判涨停）。"""
+    """连板高度：历史按收盘涨停累计；当日仅当现价仍涨停时 +1（炸板未回封不计当日）。"""
     p = STATE.get("params") or {}
     pc_map = {c: v.get("prev_close") for c, v in (p.get("stocks") or {}).items()}
-    rows = hist_rows_adj(code, OBS_LIANBAN_LOOKBACK + 2,
-                         ("open", "high", "low", "close"))
+    rows = hist_rows_adj(code, OBS_LIANBAN_LOOKBACK + 2, ("close",))
     if not rows:
-        return 0
-    h = 0
-    for i in range(len(rows) - 1, -1, -1):
-        r = rows[i]
-        pc = pc_map.get(code)
-        if i > 0:
-            pc = fnum(rows[i - 1].get("close")) or pc
-        if pc and is_limit_up(pc, r["close"], r["high"], code, name):
-            h += 1
-        else:
-            break
+        h_hist = 0
+    else:
+        day = today_str()
+        end = len(rows) - 1
+        if end >= 0:
+            rd = str(rows[end].get("_dt", "")).replace("-", "")[:8]
+            if rd == day or (not rd and end == len(rows) - 1):
+                end -= 1
+        h_hist = 0
+        for i in range(end, -1, -1):
+            r = rows[i]
+            pc = fnum(rows[i - 1].get("close")) if i > 0 else pc_map.get(code)
+            if _obs_close_limit_up(pc, r.get("close"), code, name):
+                h_hist += 1
+            else:
+                break
     snaps = get_snaps([code])
-    s = snaps.get(code)
-    b = bar_from_snap(s, pc_map.get(code))
-    if b and is_limit_up(b.get("pc"), b["c"], b["h"], code, name, b.get("up_px")):
-        h = max(h, 1)
-    return h
+    b = bar_from_snap(snaps.get(code), pc_map.get(code))
+    if b and is_limit_up(b.get("pc"), b["c"], b["c"], code, name, b.get("up_px")):
+        return h_hist + 1
+    return h_hist
 
 
 def _obs_sector_limit_heights(sec, snaps, prev_closes, stocks_meta):
@@ -4723,7 +4741,7 @@ def _obs_sector_limit_heights(sec, snaps, prev_closes, stocks_meta):
         if not b:
             continue
         nm = (stocks_meta.get(code) or {}).get("name") or ""
-        if not is_limit_up(b.get("pc"), b["c"], b["h"], code, nm, b.get("up_px")):
+        if not is_limit_up(b.get("pc"), b["c"], b["c"], code, nm, b.get("up_px")):
             continue
         hs.append(_obs_lianban_height(code, nm))
     hs.sort(reverse=True)
@@ -4779,24 +4797,33 @@ def obs_close_buy_day_heights():
 
 
 def _obs_height_promotion_tag(ref_max, ref_second, hs):
-    """相对买入日基准判断高度维持 / 降一档后仍有晋级。"""
+    """相对买入日收盘最高/次高板，判断晋级标签（维持晋级与降档晋级分开记）。"""
     if not hs:
         return "高度断档"
     cur_max = hs[0]
     cur_second = hs[1] if len(hs) > 1 else 0
     ref_max = int(ref_max or 0)
     ref_second = int(ref_second or 0)
-    if cur_max > ref_max:
+    if cur_max > ref_max and ref_max >= 0:
         return "高度维持·原最高板晋级"
+    if ref_max > 0 and cur_second >= ref_max:
+        return "高度维持·次高板晋级至原最高高度"
+    if ref_second > 0 and len(hs) > 2 and hs[2] >= ref_second:
+        return "高度维持·再低一档晋级至原次高高度"
+    if ref_max > 0 and cur_max == ref_max - 1 and cur_max > 0:
+        if ref_second > 0 and cur_second >= ref_second:
+            return "高度降一档·仍有晋级"
+        return "高度降一档·仍有涨停"
     if cur_max == ref_max and cur_max > 0:
         return "高度维持"
-    if cur_second >= ref_max and ref_max > 0:
-        return "高度维持·次高板晋级至原最高高度"
-    if len(hs) > 2 and hs[2] >= ref_second and ref_second > 0:
-        return "高度维持·再低一档晋级至原次高高度"
-    if cur_max == max(0, ref_max - 1) and cur_max > 0:
-        return "高度降一档·仍有涨停"
     return "高度走弱"
+
+
+def _obs_height_alive_for_rebuy(tag):
+    """★成立须高度仍在：有晋级；走弱/断档/仅持平不算。"""
+    if tag in ("高度走弱", "高度断档", "高度维持", "高度降一档·仍有涨停"):
+        return False
+    return ("晋级" in tag) or tag.startswith("高度维持·")
 
 
 def obs_start_session(code, sector, sell_reason=""):
@@ -4811,8 +4838,16 @@ def obs_start_session(code, sector, sell_reason=""):
         "days_left": OBS_POST_SELL_DAYS,
         "ladder_cum": [],
         "low_code_pct": None, "low_sector_ret": None,
-        "prev_window_net": None, "last_pos_net": None,
-        "flip_pending": False, "rebuy_logged": False,
+        "low_seen": False,
+        "price_recovered": False,
+        "recover_code_pct": None, "recover_sector_ret": None,
+        "in_pullback": False,
+        "l2_cum_anchor": None,
+        "l2_anchor_set": False,
+        "prev_window_net": None,
+        "flip_stage": 0,
+        "flip_first_win": None,
+        "rebuy_logged": False,
         "height_tag": "",
         "windows": [],
     }
@@ -4826,8 +4861,8 @@ def _obs_sector_bar_ret(sec, snaps, prev_closes):
     return sb["ret"] if sb else None
 
 
-def _obs_window_sector_big_net(sec, snaps, params):
-    """15 分钟窗板块大单净额（元）。回测无 L2 返回 None。"""
+def _obs_sector_l2_cum(sec, snaps, params):
+    """板块成分股当日 L2 大单买/卖累计（元）。"""
     total_buy = total_sell = 0.0
     any_ok = False
     for code in (sec.get("codes") or []):
@@ -4839,7 +4874,26 @@ def _obs_window_sector_big_net(sec, snaps, params):
         total_sell += fnum(f.get("sell"))
     if not any_ok:
         return None
-    return total_buy - total_sell
+    return {"buy": total_buy, "sell": total_sell}
+
+
+def _obs_window_sector_big_net(sec, sess, snaps, params):
+    """15 分钟窗增量：本窗大单买、卖、净额（相对上一观察窗末的累计）。"""
+    cum = _obs_sector_l2_cum(sec, snaps, params)
+    if cum is None:
+        return None
+    if not sess.get("l2_anchor_set"):
+        sess["l2_cum_anchor"] = dict(cum)
+        sess["l2_anchor_set"] = True
+        return {"buy": 0.0, "sell": 0.0, "net": 0.0}
+    prev = sess.get("l2_cum_anchor") or {"buy": 0.0, "sell": 0.0}
+    win = {
+        "buy": cum["buy"] - fnum(prev.get("buy")),
+        "sell": cum["sell"] - fnum(prev.get("sell")),
+    }
+    win["net"] = win["buy"] - win["sell"]
+    sess["l2_cum_anchor"] = dict(cum)
+    return win
 
 
 def _obs_code_ret(code, snaps, prev_closes):
@@ -4860,8 +4914,8 @@ def _obs_is_15m_slot(hm):
     return (t - 9 * 60 - 30) % OBS_SLOT_MIN == 0
 
 
-def obs_tick_15m(context, hm):
-    if not _obs_is_15m_slot(hm):
+def obs_tick_15m(context, hm, force=False):
+    if not force and not _obs_is_15m_slot(hm):
         return
     if STATE.get("obs_last_slot") == hm:
         return
@@ -4905,58 +4959,101 @@ def obs_tick_15m(context, hm):
         sec_ret = _obs_sector_bar_ret(sec, snaps, prev_closes)
         if code_ret is not None:
             low = sess.get("low_code_pct")
-            sess["low_code_pct"] = code_ret if low is None else min(low, code_ret)
+            new_low = code_ret if low is None else min(low, code_ret)
+            if low is None or new_low < low - 1e-6:
+                sess["low_seen"] = True
+            sess["low_code_pct"] = new_low
         if sec_ret is not None:
             low_s = sess.get("low_sector_ret")
-            sess["low_sector_ret"] = sec_ret if low_s is None else min(low_s, sec_ret)
+            new_low_s = sec_ret if low_s is None else min(low_s, sec_ret)
+            if low_s is None or new_low_s < low_s - 1e-6:
+                sess["low_seen"] = True
+            sess["low_sector_ret"] = new_low_s
 
-        win_net = _obs_window_sector_big_net(sec, snaps, p)
-        new_seals = len([h for h in hs if h not in ladder])
-        win = {"hm": hm, "net": win_net, "new_limit_heights": hs[:3],
-               "height_tag": tag, "code_ret": code_ret, "sector_ret": sec_ret}
-        sess.setdefault("windows", []).append(win)
+        win = _obs_window_sector_big_net(sec, sess, snaps, p)
+        win_net = win["net"] if win else None
+        win_buy = fnum(win.get("buy")) if win else 0.0
+        win_sell = fnum(win.get("sell")) if win else 0.0
+        sess.setdefault("windows", []).append({
+            "hm": hm, "net": win_net, "win_buy": win_buy, "win_sell": win_sell,
+            "height_tag": tag, "code_ret": code_ret, "sector_ret": sec_ret,
+        })
 
-        l2_flip_ok = l2_two_pos_ok = l2_pullback_ok = True
+        height_ok = _obs_height_alive_for_rebuy(tag)
+
+        l2_flip_ok = l2_two_buy_ok = l2_pullback_ok = True
         if not _obs_l2_relax():
-            pn = sess.get("prev_window_net")
-            if pn is not None and win_net is not None:
-                if pn < 0 <= win_net:
-                    sess["flip_pending"] = True
-                elif sess.get("flip_pending") and win_net > 0:
-                    l2_flip_ok = True
-                    sess["flip_pending"] = False
-                elif sess.get("flip_pending"):
-                    l2_flip_ok = False
-            else:
+            if win is None:
                 l2_flip_ok = False
-            l2_two_pos_ok = win_net is not None and win_net > 0
-            if sess.get("last_pos_net") is not None and win_net is not None:
-                l2_two_pos_ok = l2_two_pos_ok and sess["last_pos_net"] > 0
-            if code_ret is not None and sess.get("low_code_pct") is not None:
-                if code_ret < sess["low_code_pct"] - 0.05 and win_net is not None:
-                    l2_pullback_ok = win_net >= 0
+            else:
+                pn = sess.get("prev_window_net")
+                stage = int(sess.get("flip_stage") or 0)
+                if pn is not None and win_net is not None and pn < 0 and win_net > 0:
+                    sess["flip_stage"] = 1
+                    sess["flip_first_win"] = dict(win)
+                    stage = 1
+                    l2_flip_ok = False
+                elif stage == 1 and win_net is not None and win_net <= 0:
+                    sess["flip_stage"] = 0
+                    sess["flip_first_win"] = None
+                    l2_flip_ok = False
+                elif stage == 1 and win_net is not None and win_net > 0:
+                    first = sess.get("flip_first_win") or {}
+                    f_b, f_s = fnum(first.get("buy")), fnum(first.get("sell"))
+                    if f_b > f_s and win_buy > win_sell:
+                        sess["flip_stage"] = 2
+                        l2_flip_ok = False
+                    else:
+                        l2_flip_ok = False
+                elif stage >= 2:
+                    l2_flip_ok = True
+                else:
+                    l2_flip_ok = False
+                l2_two_buy_ok = (sess.get("flip_stage") or 0) >= 2
+                if l2_two_buy_ok and not (win_buy > win_sell):
+                    l2_two_buy_ok = False
         else:
-            if win_net is None:
+            if win is None:
                 _log_backtest_l2_pass("接回观察15分钟大单净额")
+            l2_flip_ok = l2_two_buy_ok = True
 
-        price_recover = True
-        if code_ret is not None and sess.get("low_code_pct") is not None:
-            price_recover = code_ret >= sess["low_code_pct"]
-        if sec_ret is not None and sess.get("low_sector_ret") is not None:
-            price_recover = price_recover and sec_ret >= sess["low_sector_ret"]
+        price_recover = False
+        if sess.get("low_seen"):
+            lc, ls = sess.get("low_code_pct"), sess.get("low_sector_ret")
+            if code_ret is not None and sec_ret is not None and lc is not None and ls is not None:
+                if (code_ret >= lc + OBS_RECOVER_BUMP and sec_ret >= ls + OBS_RECOVER_BUMP):
+                    price_recover = True
+                    if not sess.get("price_recovered"):
+                        sess["price_recovered"] = True
+                        sess["recover_code_pct"] = code_ret
+                        sess["recover_sector_ret"] = sec_ret
+                        sess["in_pullback"] = False
+                        log.info("[接回观察] 价格收回成立（口径：较会话最低涨幅高出≥%.1f个百分点）"
+                                 % OBS_RECOVER_BUMP)
 
-        if (l2_flip_ok and l2_two_pos_ok and price_recover and l2_pullback_ok
-                and not sess.get("rebuy_logged")):
+        if sess.get("price_recovered"):
+            rc, rs = sess.get("recover_code_pct"), sess.get("recover_sector_ret")
+            if code_ret is not None and rc is not None and code_ret <= rc - OBS_PULLBACK_DROP:
+                sess["in_pullback"] = True
+            if sec_ret is not None and rs is not None and sec_ret <= rs - OBS_PULLBACK_DROP:
+                sess["in_pullback"] = True
+        if sess.get("in_pullback"):
+            if not _obs_l2_relax():
+                l2_pullback_ok = win is not None and win_net is not None and win_net >= 0
+            else:
+                _log_backtest_l2_pass("接回观察回调窗大单净额")
+
+        can_establish = (height_ok and l2_two_buy_ok and price_recover
+                         and l2_pullback_ok and (l2_flip_ok or _obs_l2_relax()))
+        if can_establish and not sess.get("rebuy_logged"):
             sess["rebuy_logged"] = True
-            log.info("[接回观察] ★成立 code=%s sector=%s hm=%s 高度=%s"
-                     % (code, sess.get("sector"), hm, tag))
+            log.info("[接回观察] ★成立 code=%s sector=%s hm=%s 高度=%s（收回口径≥%.1fpp）"
+                     % (code, sess.get("sector"), hm, tag, OBS_RECOVER_BUMP))
             if REBUY_OBS_AUTO_ORDER:
                 log.info("[接回观察] REBUY_OBS_AUTO_ORDER=True 但未实现自动接回单（请手工）")
 
         if win_net is not None:
             sess["prev_window_net"] = win_net
-            if win_net > 0:
-                sess["last_pos_net"] = win_net
 
     STATE["obs_sessions"] = active
 
@@ -6683,6 +6780,7 @@ def _task_1445(context):
         STATE["eod_done"] = today_str()
         log.error("%s 判定异常（不影响主判定）：%s" % (sell_tag("14:45"), e))
     try:
+        obs_tick_15m(context, "14:45", force=True)
         obs_close_buy_day_heights()
         obs_roll_sessions_eod()
     except Exception as e:
