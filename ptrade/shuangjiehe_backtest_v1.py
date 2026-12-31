@@ -4814,7 +4814,7 @@ def _obs_sector_limit_stock_map(sec, snaps, prev_closes, stocks_meta):
 
 
 def _obs_eval_height_tag(sess, sec, snaps, prev_closes, stocks_meta):
-    """按买入日登记的个股高度快照，判断今日是否有股 height=参照+1 且仍涨停。"""
+    """买入日个股高度快照为参照：现价仍涨停且今日高度≥参照+1，视为仍在晋级（可连板累加）。"""
     ref_map = sess.get("ref_stock_heights") or {}
     ref_max = int(sess.get("ref_max_h") or 0)
     ref_second = int(sess.get("ref_second_h") or 0)
@@ -4832,16 +4832,18 @@ def _obs_eval_height_tag(sess, sec, snaps, prev_closes, stocks_meta):
         if not is_limit_up(b.get("pc"), b["c"], b["c"], code, nm, b.get("up_px")):
             continue
         ch = _obs_lianban_height(code, nm)
-        if ch == rh + 1:
+        if ch >= rh + 1:
             promotions.append((code, rh, ch))
 
     if promotions:
         if ref_max > 0 and cur_max < ref_max:
             tag = "高度降一档·仍有晋级"
-        elif ref_second > 0 and any(rh == ref_second for _, rh, _ in promotions):
-            tag = "高度维持·次高板个股晋级"
         elif ref_max > 0 and any(rh == ref_max for _, rh, _ in promotions):
             tag = "高度维持·原最高板个股晋级"
+        elif ref_second > 0 and any(rh == ref_second for _, rh, _ in promotions):
+            tag = "高度维持·次高板个股晋级"
+        elif ref_second > 0 and any(rh < ref_second for _, rh, _ in promotions):
+            tag = "高度维持·更低一档个股晋级"
         else:
             tag = "高度维持·个股晋级"
         return tag, promotions
