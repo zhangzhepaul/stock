@@ -2,7 +2,11 @@
 """双结合回测版（底稿：双思路融合 user_strategy_v2）
 
 在 user_strategy_v2 的买卖主逻辑上增加：
-  · 回测无 L2：买入路径上依赖 L2/逐笔的门槛按「通过」处理并打 [回测L2放行] 日志
+  · 回测无快照：5 分钟路径（规则C / 速判全池 / 加速买A选股 / 加速买B板块统计）
+    在 get_snapshot 缺失或为空时，改用 get_history 拼当日 OHLC，与 14:00 早判同一条取数
+  · 回测无 L2：即使平台仍挂着 get_individual_transaction 也视为不可用；
+    买入路径上依赖 L2/逐笔的门槛按「通过」处理并打 [回测L2放行] 日志。
+    不每个 5 分钟档重探，14:45 也不用逐笔扫全池
   · 板块连板高度、15 分钟窗口观察、卖出后 3 个交易日接回观察（只记录，不自动下接回单）
   · 手工买入纳入观察（adopt_broker_positions / 台账登记时挂接）
 
@@ -1236,15 +1240,26 @@ def ensure_market_params():
 # ═══════════════════════════════════════════════════════════════════════════
 
 def get_snaps(codes):
-    """批量快照 → {code: dict}。取不到就跳过，不抛异常。"""
+    """批量快照 → {code: dict}。取不到就跳过，不抛异常。
+
+    回测里 get_snapshot 常缺失或空返回：缺的代码用 get_history 拼当日 OHLC，
+    与 14:00 早判 idx_live_bar 同一条分钟/日线路径。实盘仍只认快照。
+    """
     out = {}
     if not codes:
         return out
+    codes = list(codes)
+    backtest = _engine_is_backtest() is True
     try:
-        res = get_snapshot(list(codes))
+        res = get_snapshot(codes)
     except Exception as e:
-        log.error("get_snapshot 失败：%s" % e)
-        return out
+        if backtest:
+            if not STATE.get("_bt_snap_fail_logged"):
+                STATE["_bt_snap_fail_logged"] = True
+                log.info("[回测行情] get_snapshot 不可用，5分钟路径改用 get_history OHLC")
+        else:
+            log.error("get_snapshot 失败：%s" % e)
+        res = None
     stale = []
     if isinstance(res, dict):
         for c in codes:
@@ -1258,6 +1273,8 @@ def get_snaps(codes):
         STATE["stale_snap_day"] = today_str()
         log.info("[行情] %d 只快照不是今天的，已忽略：%s"
                  % (len(stale), "、".join(stale[:8])))
+    if backtest:
+        _backtest_fill_history_snaps(out, codes)
     return out
 
 
@@ -1423,7 +1440,12 @@ def _parse_l2_raw(raw, code):
 
 
 def _call_l2_tx(code, count, pos, search_direction=1):
-    """调用 L2 逐笔；API 不存在返回 'noapi'；失败返回 None。"""
+    """调用 L2 逐笔；API 不存在返回 'noapi'；失败返回 None。
+
+    回测里该函数可能仍存在、平台只告警：一律当 API 缺失，避免每档重探和 14:45 全池告警。
+    """
+    if _engine_is_backtest() is True:
+        return "noapi"
     d = int(search_direction)
     try:
         return get_individual_transaction(
@@ -1798,6 +1820,8 @@ def _l2_result(acc):
 
 def l2_prefetch(hm):
     """分钟级预拉逐笔：轮流推进股票池，摊薄 14:00 / 14:45 的拉取量。"""
+    if _engine_is_backtest() is True:
+        return
     if STATE.get("l2_api_missing") or STATE.get("l2_task_busy"):
         return
     if hm in FUSION_SCHEDULE_HHMM or hm == "14:44":
@@ -1863,13 +1887,27 @@ def l2_prefetch(hm):
                  % (hm, len(done), len(codes), sum(a.get("n", 0) for a in done)))
 
 
+def _mark_backtest_l2_unavailable(label="回测"):
+    """回测把 get_individual_transaction 视为不可用，即使函数存在且平台只告警。"""
+    STATE["fund_mode"] = "none"
+    STATE["l2_api_missing"] = True
+    if STATE.get("_bt_l2_missing_logged") != today_str():
+        STATE["_bt_l2_missing_logged"] = today_str()
+        log.info("[%s] 回测不支持 get_individual_transaction → FUND_MODE=none"
+                 "（买入路径按 BACKTEST_L2_BUY_PASS 放行；不再每档重探）" % label)
+
+
 def probe_l2(label="启动"):
     """探针：能拉到逐笔 → fund_mode=l2。
 
     initialize 空返回不锁死（→ pending），盘中 ensure_l2 可重探。
     仅 API 不存在（noapi）才设 l2_api_missing / fund_mode=none。
+    回测直接视为 API 缺失，不调用、不重探。
     返回 True=已确认 l2。
     """
+    if _engine_is_backtest() is True:
+        _mark_backtest_l2_unavailable(label)
+        return False
     STATE["l2_cache"] = {}
     STATE["l2_shadow"] = {}
     STATE["l2_broken"] = {}
@@ -1907,7 +1945,11 @@ def ensure_l2(label):
     """盘中确保 L2：每个时点清空逐笔缓存，避免 10:30 净额/空结果锁到 14:45。
 
     已是 l2 → 只清缓存后返回；API 缺失不重试；pending 再探。
+    回测不重探，直接按 L2 缺失。
     """
+    if _engine_is_backtest() is True:
+        _mark_backtest_l2_unavailable(label)
+        return False
     STATE["l2_cache"] = {}
     STATE["l2_shadow"] = {}
     STATE["l2_broken"] = {}
@@ -1976,7 +2018,7 @@ def hist_rows_adj(code, count, fields):
     return rows
 
 
-def hist_rows(code, count, freq, fields, fq=None):
+def hist_rows(code, count, freq, fields, fq=None, quiet=False):
     """历史 K 线 → [{field: value}]，遇到任何异常返回 []。"""
     try:
         res = get_history(count, freq, list(fields), code, fq=fq, include=True)
@@ -1990,7 +2032,8 @@ def hist_rows(code, count, freq, fields, fq=None):
                 log.error("get_history 不可用（程序初始化阶段）→ 用 daily_params 冷启动；"
                           "盘中定时任务将重试 board_map 行情自建")
             return []
-        log.error("get_history(%s,%s) 失败：%s" % (code, freq, e))
+        if not quiet:
+            log.error("get_history(%s,%s) 失败：%s" % (code, freq, e))
         return []
     df = res
     if isinstance(res, dict):
@@ -2011,9 +2054,113 @@ def hist_rows(code, count, freq, fields, fq=None):
                 r[field] = fnum(df[field].iloc[i])
             rows.append(r)
     except Exception as e:
-        log.error("解析 get_history 结果失败：%s" % e)
+        if not quiet:
+            log.error("解析 get_history 结果失败：%s" % e)
         return []
     return rows
+
+
+def _index_like_code(code):
+    if code in ("000001.SS", "399001.SZ"):
+        return True
+    if code in INDEX_FALLBACK or code in [v[0] for v in INDEX_FALLBACK.values()]:
+        return True
+    p = STATE.get("params") or {}
+    return code in (p.get("index") or {})
+
+
+def _param_prev_close(code):
+    """参数包昨收：个股 prev_close / ETF close / 指数 closes[-1]。"""
+    p = STATE.get("params") or {}
+    st = (p.get("stocks") or {}).get(code) or {}
+    v = fnum(st.get("prev_close"))
+    if v:
+        return v
+    et = (p.get("etf") or {}).get(code) or {}
+    v = fnum(et.get("close"))
+    if v:
+        return v
+    idx = (p.get("index") or {}).get(code) or {}
+    closes = [fnum(x) for x in (idx.get("closes") or []) if fnum(x)]
+    return closes[-1] if closes else None
+
+
+def _hist_today_ohlc(code, fq=None, quiet=False):
+    """当日截止当前的 OHLC：30 分钟聚合，失败退 1 分钟，再退日线。只认今天。"""
+    d0 = today_str()
+    fields = ("open", "high", "low", "close")
+    for freq in ("30m", "1m"):
+        rows = hist_rows(code, 16, freq, fields, fq=fq, quiet=quiet)
+        if not rows and fq:
+            rows = hist_rows(code, 16, freq, fields, quiet=quiet)
+        if not rows:
+            continue
+        todays = [r for r in rows if _row_day(r) == d0 and fnum(r.get("close")) > 0]
+        if not todays or not any(r["low"] > 0 for r in todays):
+            continue
+        o = todays[0]["open"]
+        h = max(r["high"] for r in todays)
+        l = min(r["low"] for r in todays if r["low"] > 0)
+        c = todays[-1]["close"]
+        if o and c:
+            return {"open_px": o, "high_px": h, "low_px": l, "last_px": c}
+    rows = hist_rows(code, 2, "1d", fields, fq=fq, quiet=quiet)
+    if not rows and fq:
+        rows = hist_rows(code, 2, "1d", fields, quiet=quiet)
+    if rows and _row_day(rows[-1]) == d0:
+        r = rows[-1]
+        if r.get("open") and r.get("close"):
+            return {"open_px": r["open"], "high_px": r["high"],
+                    "low_px": r["low"], "last_px": r["close"]}
+    return None
+
+
+def _bt_snap_cache_bucket():
+    hm = str(STATE.get("slot_hm") or STATE.get("watch_hm") or "")
+    if not hm:
+        return None
+    key = today_str() + "|" + hm
+    cache = STATE.get("_bt_snap_cache")
+    if not isinstance(cache, dict) or cache.get("key") != key:
+        cache = {"key": key, "data": {}}
+        STATE["_bt_snap_cache"] = cache
+    return cache["data"]
+
+
+def _hist_snap_for_code(code):
+    """回测缺快照时，用 get_history 拼成快照字段。"""
+    fq = None if _index_like_code(code) else HIST_FQ
+    ohlc = _hist_today_ohlc(code, fq=fq, quiet=True)
+    if not ohlc:
+        return None
+    snap = dict(ohlc)
+    prev = _param_prev_close(code)
+    if prev:
+        snap["preclose_px"] = prev
+    return snap
+
+
+def _backtest_fill_history_snaps(out, codes):
+    """快照缺失的代码用当日历史 K 线补齐。有快照的代码不动。"""
+    missing = [c for c in codes if c not in out]
+    if not missing:
+        return out
+    cache = _bt_snap_cache_bucket()
+    filled = 0
+    for code in missing:
+        snap = cache.get(code) if cache is not None else None
+        if snap is None:
+            snap = _hist_snap_for_code(code)
+            if cache is not None and snap:
+                cache[code] = snap
+        if snap:
+            out[code] = snap
+            filled += 1
+    if filled and STATE.get("_bt_hist_fill_logged") != today_str():
+        STATE["_bt_hist_fill_logged"] = today_str()
+        log.info("[回测行情] 快照缺失，已用 get_history 补当日 OHLC %d/%d"
+                 % (filled, len(missing)))
+    return out
 
 
 def idx_live_bar(code, prev_close, snaps=None):
@@ -2036,30 +2183,14 @@ def idx_live_bar(code, prev_close, snaps=None):
 
 def idx_intraday_bar(code, prev_close):
     """指数当日「截止当前」的 K 线：用 30 分钟线聚合，失败退回日线。只认今天的 K 线。"""
-    d0 = today_str()
-    for freq in ("30m", "1m"):
-        rows = hist_rows(code, 16, freq, ("open", "high", "low", "close"))
-        if not rows:
-            continue
-        todays = [r for r in rows if _row_day(r) == d0 and fnum(r.get("close")) > 0]
-        if not todays or not any(r["low"] > 0 for r in todays):
-            continue
-        o = todays[0]["open"]
-        h = max(r["high"] for r in todays)
-        l = min(r["low"] for r in todays if r["low"] > 0)
-        c = todays[-1]["close"]
-        if not (o and c and prev_close):
-            continue
-        return bar_from_snap({"open_px": o, "high_px": h, "low_px": l,
-                              "last_px": c, "preclose_px": prev_close}, abs_body=True)
-    # 退回日线（含今日未收盘 bar）
-    rows = hist_rows(code, 2, "1d", ("open", "high", "low", "close"))
-    if rows and _row_day(rows[-1]) == d0:
-        r = rows[-1]
-        return bar_from_snap({"open_px": r["open"], "high_px": r["high"],
-                              "low_px": r["low"], "last_px": r["close"],
-                              "preclose_px": prev_close}, abs_body=True)
-    return None
+    if not prev_close:
+        return None
+    ohlc = _hist_today_ohlc(code)
+    if not ohlc:
+        return None
+    snap = dict(ohlc)
+    snap["preclose_px"] = prev_close
+    return bar_from_snap(snap, prev_close, abs_body=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2186,11 +2317,18 @@ INDEX_FALLBACK = {"000001.SS": ("000300.SS", "沪深300"),
 def index_fallback_bar(code):
     """单个指数快照缺失时取替代指数的当日 K 线 → (bar, 替代代码, 名称)。"""
     alt, name = INDEX_FALLBACK[code]
-    return today_index_bar(get_snaps([alt]).get(alt)), alt, name
+    snaps = get_snaps([alt])
+    bar = today_index_bar(snaps.get(alt), _param_prev_close(alt))
+    if not bar:
+        bar = idx_live_bar(alt, _param_prev_close(alt), snaps)
+    return bar, alt, name
 
 
 def today_index_bar(s, prev=None):
-    """今天的指数快照 → K 线；快照缺失或不是今天返回 None。"""
+    """今天的指数快照 → K 线；快照缺失或不是今天返回 None。
+
+    回测快照缺失时 get_snaps 已把 get_history OHLC 填进同一字段，这里仍按快照口径解析。
+    """
     if not s or not snap_is_today(s):
         return None
     return bar_from_snap(s, prev, abs_body=True)
@@ -2416,8 +2554,8 @@ def brief_judge():
     idx_p = p.get("index") or {}
     sz_prev = ((idx_p.get("399001.SZ") or {}).get("closes") or [None])[-1]
     sh_prev = ((idx_p.get("000001.SS") or {}).get("closes") or [None])[-1]
-    sz = today_index_bar(snaps.get("399001.SZ"), sz_prev)
-    sh = today_index_bar(snaps.get("000001.SS"), sh_prev)
+    sz = idx_live_bar("399001.SZ", sz_prev, snaps) or today_index_bar(snaps.get("399001.SZ"), sz_prev)
+    sh = idx_live_bar("000001.SS", sh_prev, snaps) or today_index_bar(snaps.get("000001.SS"), sh_prev)
     def uob_txt(b):
         if not b:
             return "缺失"
@@ -2425,8 +2563,8 @@ def brief_judge():
 
     if not sz or not sh:
         again = get_snaps(["399001.SZ", "000001.SS"])
-        sz = sz or today_index_bar(again.get("399001.SZ"), sz_prev)
-        sh = sh or today_index_bar(again.get("000001.SS"), sh_prev)
+        sz = sz or idx_live_bar("399001.SZ", sz_prev, again) or today_index_bar(again.get("399001.SZ"), sz_prev)
+        sh = sh or idx_live_bar("000001.SS", sh_prev, again) or today_index_bar(again.get("000001.SS"), sh_prev)
     sz_closes = None
     if bool(sz) != bool(sh):
         code, label = ("000001.SS", "上证") if not sh else ("399001.SZ", "深证")
@@ -2443,8 +2581,8 @@ def brief_judge():
     rules = market_rules(sh, sz, sz_closes)
     if not sz or not sh:
         miss = "、".join(n for n, b in (("上证", sh), ("深证", sz)) if not b)
-        return log_decision("不开", "指数快照缺失 → 今天不新开仓",
-                            ["%s快照缺失，无法判定规则C" % miss], None, rules, None)
+        return log_decision("不开", "指数行情缺失 → 今天不新开仓",
+                            ["%s快照与历史K线均缺失，无法判定规则C" % miss], None, rules, None)
     log.info("[速判] 规则C：%s" % (rules["c_text"] or "未触发（上证%s/深证%s）"
                                    % (uob_txt(sh), uob_txt(sz))))
     log.info("[速判] %s" % rules["b_text"])
@@ -5274,7 +5412,8 @@ def eval_b_pass(hm=None, snaps=None, prev_closes=None):
     shp = (p.get("index") or {}).get("000001.SS") or {}
     if shp.get("closes"):
         sh_prev = shp["closes"][-1]
-    idx_bar = bar_from_snap(snaps.get("000001.SS"), sh_prev)
+    idx_bar = idx_live_bar("000001.SS", sh_prev, snaps) or bar_from_snap(
+        snaps.get("000001.SS"), sh_prev)
     idx_rise = (idx_bar["ret"] / 100.0) if idx_bar else 0.0
 
     stocks_meta = p.get("stocks") or {}
@@ -5827,12 +5966,12 @@ def pick_accel_buy_target(hm):
     idx_p = p.get("index") or {}
     sz_prev = ((idx_p.get("399001.SZ") or {}).get("closes") or [None])[-1]
     sh_prev = ((idx_p.get("000001.SS") or {}).get("closes") or [None])[-1]
-    sz = today_index_bar(snaps.get("399001.SZ"), sz_prev)
-    sh = today_index_bar(snaps.get("000001.SS"), sh_prev)
+    sz = idx_live_bar("399001.SZ", sz_prev, snaps) or today_index_bar(snaps.get("399001.SZ"), sz_prev)
+    sh = idx_live_bar("000001.SS", sh_prev, snaps) or today_index_bar(snaps.get("000001.SS"), sh_prev)
     if not sz or not sh:
         again = get_snaps(["399001.SZ", "000001.SS"])
-        sz = sz or today_index_bar(again.get("399001.SZ"), sz_prev)
-        sh = sh or today_index_bar(again.get("000001.SS"), sh_prev)
+        sz = sz or idx_live_bar("399001.SZ", sz_prev, again) or today_index_bar(again.get("399001.SZ"), sz_prev)
+        sh = sh or idx_live_bar("000001.SS", sh_prev, again) or today_index_bar(again.get("000001.SS"), sh_prev)
     sz_closes = None
     if bool(sz) != bool(sh):
         code, label = ("000001.SS", "上证") if not sh else ("399001.SZ", "深证")
@@ -5848,7 +5987,7 @@ def pick_accel_buy_target(hm):
     rules = market_rules(sh, sz, sz_closes)
     if not sz or not sh:
         miss = "、".join(n for n, b in (("上证", sh), ("深证", sz)) if not b)
-        log.info("[加速买 %s] 本档不开：%s快照缺失，无法判定规则C" % (hm, miss))
+        log.info("[加速买 %s] 本档不开：%s快照与历史K线均缺失，无法判定规则C" % (hm, miss))
         return None
     if rules["c_status"] == "ban":
         log.info("[加速买 %s] 本档不开：规则C倾向" % hm)
@@ -6477,7 +6616,7 @@ def _startup_checks(context):
     STATE["startup_pending"] = False
     _sync_sim_day(context)
 
-    # 盘前常无逐笔；空返回 → pending，盘中 ensure_l2 再探（不锁死整天）
+    # 回测：逐笔接口即使存在也视为不可用。实盘盘前常无逐笔；空返回 → pending，盘中 ensure_l2 再探
     probe_l2("启动")
 
     # 券商里台账没有的持仓（含手工买入）全部收进来，一律按策略规则判卖；
@@ -6676,6 +6815,7 @@ def _l2_budget(hm):
 
 def _run_task(fn, context, hm):
     """定时任务执行期间暂停 handle_data 的逐笔预拉，并限制本任务的逐笔耗时。"""
+    STATE["slot_hm"] = hm
     STATE["l2_task_busy"] = True
     STATE["l2_deadline"] = _l2_budget(hm)
     try:
@@ -6871,14 +7011,16 @@ def _task_1445(context):
         p = STATE.get("params") or {}
         codes = list((p.get("stocks") or {}).keys())
         if codes:
-            if _engine_is_backtest() is not True:
+            if _engine_is_backtest() is True:
+                log.info("[落盘] 回测无 L2，跳过全池 get_individual_transaction")
+            else:
                 STATE["l2_deadline"] = _fund_deadline_dt()
-            # 卖出阶段超时的股票，落盘时再给一次机会
-            for ck, why in list((STATE.get("l2_broken") or {}).items()):
-                if why == "paused":
-                    STATE["l2_broken"].pop(ck, None)
-                    (STATE.get("l2_cache") or {}).pop(ck, None)
-            save_fund_yest(get_snaps(codes), p)
+                # 卖出阶段超时的股票，落盘时再给一次机会
+                for ck, why in list((STATE.get("l2_broken") or {}).items()):
+                    if why == "paused":
+                        STATE["l2_broken"].pop(ck, None)
+                        (STATE.get("l2_cache") or {}).pop(ck, None)
+                save_fund_yest(get_snaps(codes), p)
     except Exception as e:
         log.error("[落盘] fund_ratio_yest 失败（不影响主判定）：%s" % e)
     try:
