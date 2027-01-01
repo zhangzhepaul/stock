@@ -5120,10 +5120,15 @@ def obs_start_session(code, sector, sell_reason=""):
                 old["sell_reason"] = sell_reason
             return
     meta = (STATE.get("obs_holdings") or {}).get(code) or {}
+    saved = (STATE.get("obs_saved_refs") or {}).get(code) or {}
+    if not meta and saved:
+        meta = saved
     sector = sector or meta.get("sector") or _obs_sector_for_code(code)
     if not sector:
         return
     ref_snap = dict(meta.get("limit_snap") or {})
+    if not ref_snap and saved.get("limit_snap"):
+        ref_snap = dict(saved.get("limit_snap") or {})
     if not ref_snap:
         p = STATE.get("params") or {}
         sec_obj = next((s for s in (p.get("sectors") or []) if s.get("name") == sector), None)
@@ -5132,10 +5137,16 @@ def obs_start_session(code, sector, sell_reason=""):
             stocks_meta = p.get("stocks") or {}
             snaps = get_snaps(list(sec_obj.get("codes") or []))
             ref_snap = _obs_sector_limit_stock_map(sec_obj, snaps, prev_closes, stocks_meta)
+    ref_max_h = meta.get("max_h")
+    ref_second_h = meta.get("second_h")
+    if ref_max_h is None and saved.get("max_h") is not None:
+        ref_max_h = saved.get("max_h")
+    if ref_second_h is None and saved.get("second_h") is not None:
+        ref_second_h = saved.get("second_h")
     sess = {
         "code": code, "sector": sector, "sell_date": today_str(),
         "sell_reason": sell_reason or "",
-        "ref_max_h": meta.get("max_h"), "ref_second_h": meta.get("second_h"),
+        "ref_max_h": ref_max_h, "ref_second_h": ref_second_h,
         "ref_stock_heights": ref_snap,
         "days_left": OBS_POST_SELL_DAYS,
         "ladder_cum": [],
@@ -7768,7 +7779,9 @@ def try_sell(code, trigger_px, reason, hm, context=None, replace=False,
                     return ret
             if replace and (pos_meta or {}).get("exit_reason"):
                 reason = pos_meta["exit_reason"]
-        full_exit = fnum(sell_frac, 1.0) >= 0.999 and qty is None
+        # qty 在上面已被改成实际卖出数量；整仓退出要看调用方原来的入参。
+        # 半仓追价重挂会带 qty、且 sell_frac 仍是默认 1，不能按清仓启动跟踪。
+        full_exit = fnum(sell_frac, 1.0) >= 0.999 and want is None
         if ret and qty > 0:
             note_sell_for_rebuy(code, qty, reason, pos_meta, full_exit=full_exit)
         elif ret and pos_meta:
