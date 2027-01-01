@@ -8,6 +8,8 @@
     买入路径上依赖 L2/逐笔的门槛按「通过」处理，启动/当日只记一条说明，不逐板逐股刷放行日志。
     不每个 5 分钟档重探，14:45 也不用逐笔扫全池
   · 板块连板高度、15 分钟窗口观察、卖出后 3 个交易日接回观察（只记录，不自动下接回单）
+    持仓或跟踪期间，每个 15 分钟窗口打印板块等权涨幅、涨停股明细、连板晋级、
+    相对上一窗的变化；有 L2 时打印本窗大单买卖和净额，回测无 L2 时写明不可用
   · 手工买入纳入观察（adopt_broker_positions / 台账登记时挂接）
 
 实盘有 L2 时仍走原 L2 条件。接回观察成立默认不下单（REBUY_OBS_AUTO_ORDER=False）；
@@ -224,6 +226,7 @@ STATE = {"fund_src": None, "snap_logged": False,
          "obs_holdings": {},       # code → {sector, buy_date, max_h, second_h, height_tag}
          "obs_sessions": [],       # 卖出后的接回观察会话
          "obs_last_slot": None,
+         "obs_win_prev": {},       # 逐窗日志用的上一窗板块/会话快照，只给打印，不参与判定
          "obs_height_close_done": None,  # YYYYMMDD 买入日收盘梯队是否已记
          }
 
@@ -4936,6 +4939,7 @@ def obs_close_buy_day_heights():
     for sec in sectors.values():
         all_codes.extend(sec.get("codes") or [])
     snaps = get_snaps(list(dict.fromkeys(all_codes)))
+    logged_sectors = set()
     for code, meta in list((STATE.get("obs_holdings") or {}).items()):
         if str(meta.get("buy_date")) != day:
             continue
@@ -4951,6 +4955,14 @@ def obs_close_buy_day_heights():
         meta["limit_snap"] = snap
         log.info("[接回观察] 买入日收盘梯队 %s 最高板=%d 次高板=%d 涨停股%d只"
                  % (meta.get("sector"), mh, sh, len(snap)))
+        sec_name = meta.get("sector")
+        if sec_name not in logged_sectors:
+            logged_sectors.add(sec_name)
+            try:
+                _obs_log_limit_stock_rows(
+                    "买入日收盘", sec_name, snap, snaps, prev_closes, stocks_meta)
+            except Exception as e:
+                log.info("[接回观察] 买入日涨停明细打印失败：%s" % e)
     STATE["obs_height_close_done"] = day
 
 
@@ -5055,6 +5067,10 @@ def obs_start_session(code, sector, sell_reason=""):
     STATE.setdefault("obs_sessions", []).append(sess)
     log.info("[接回观察] 卖出启动跟踪 code=%s sector=%s 再观察%d个交易日"
              % (code, sector, OBS_POST_SELL_DAYS))
+    try:
+        _obs_log_session_ref(sess)
+    except Exception as e:
+        log.info("[接回观察] 卖出参照梯队打印失败：%s" % e)
 
 
 def _obs_sector_bar_ret(sec, snaps, prev_closes):
@@ -5103,6 +5119,405 @@ def _obs_code_ret(code, snaps, prev_closes):
     return b["ret"] if b else None
 
 
+def _obs_stock_name(code, stocks_meta):
+    return ((stocks_meta or {}).get(code) or {}).get("name") or ""
+
+
+def _obs_stock_label(code, stocks_meta):
+    nm = _obs_stock_name(code, stocks_meta)
+    return ("%s %s" % (code, nm)) if nm else str(code)
+
+
+def _obs_fmt_pct(x):
+    if x is None:
+        return "无"
+    return "%+.2f%%" % fnum(x)
+
+
+def _obs_fmt_pp_delta(cur, prev):
+    if cur is None or prev is None:
+        return "无"
+    return "%+.2f个百分点" % (fnum(cur) - fnum(prev))
+
+
+def _obs_fmt_amt(yuan):
+    """大单金额（元）打成带符号的万/亿。"""
+    v = fnum(yuan)
+    av = abs(v)
+    if av >= 1e8:
+        txt = "%.2f亿" % (av / 1e8)
+    else:
+        txt = "%.1f万" % (av / 1e4)
+    if v > 0:
+        return "+" + txt
+    if v < 0:
+        return "-" + txt
+    return txt
+
+
+def _obs_fmt_int_delta(cur, prev):
+    if prev is None:
+        return "无"
+    d = int(cur) - int(prev)
+    return "%+d" % d
+
+
+def _obs_limit_touch_px(pc, code, name, up_px):
+    up = fnum(up_px)
+    if pc and up > pc and up < pc * 2:
+        return up * 0.998
+    if not pc:
+        return None
+    return pc * (1 + limit_up_pct(code, name) / 100.0) * 0.998
+
+
+def _obs_bar_touched_limit(b, code, name):
+    if not b:
+        return False
+    thr = _obs_limit_touch_px(b.get("pc"), code, name, b.get("up_px"))
+    if not thr:
+        return False
+    hi = b.get("h")
+    return hi is not None and fnum(hi) >= thr
+
+
+def _obs_sector_quote_breadth(sec, snaps, prev_closes, stocks_meta):
+    """成分股行情覆盖、涨跌家数，以及最高触及涨停但现价未封的名单。"""
+    codes = list(sec.get("codes") or [])
+    up = down = flat = missing = 0
+    opened = []
+    for code in codes:
+        b = bar_from_snap(snaps.get(code), prev_closes.get(code))
+        if not b:
+            missing += 1
+            continue
+        ret = fnum(b.get("ret"))
+        if ret > 1e-9:
+            up += 1
+        elif ret < -1e-9:
+            down += 1
+        else:
+            flat += 1
+        nm = _obs_stock_name(code, stocks_meta)
+        sealed = is_limit_up(b.get("pc"), b["c"], b["c"], code, nm, b.get("up_px"))
+        if (not sealed) and _obs_bar_touched_limit(b, code, nm):
+            opened.append((code, nm, b.get("ret"), b.get("c"), b.get("h")))
+    opened.sort(key=lambda x: (-fnum(x[2]), x[0]))
+    return {
+        "members": len(codes), "quoted": len(codes) - missing, "missing": missing,
+        "up": up, "down": down, "flat": flat, "opened": opened,
+    }
+
+
+def _obs_limit_rows(limit_map, snaps, prev_closes, stocks_meta):
+    rows = []
+    for code, height in (limit_map or {}).items():
+        b = bar_from_snap(snaps.get(code), prev_closes.get(code))
+        rows.append({
+            "code": code,
+            "name": _obs_stock_name(code, stocks_meta),
+            "height": int(height or 0),
+            "ret": None if not b else b.get("ret"),
+            "px": None if not b else b.get("c"),
+            "high": None if not b else b.get("h"),
+            "up_px": None if not b else b.get("up_px"),
+        })
+    rows.sort(key=lambda r: (-r["height"], r["code"]))
+    return rows
+
+
+def _obs_log_limit_stock_rows(tag, sector, limit_map, snaps, prev_closes, stocks_meta,
+                              prev_map=None):
+    rows = _obs_limit_rows(limit_map, snaps, prev_closes, stocks_meta)
+    if not rows:
+        log.info("[接回观察] %s %s 涨停明细：无（现价仍封住涨停的成分股为 0）"
+                 % (tag, sector or ""))
+        return
+    log.info("[接回观察] %s %s 涨停明细 %d只（按连板高度降序）"
+             % (tag, sector or "", len(rows)))
+    prev_map = prev_map or {}
+    for r in rows:
+        prev_h = prev_map.get(r["code"])
+        if prev_h is None:
+            vs = "上窗未封" if prev_map else "当日首窗"
+        elif int(r["height"]) > int(prev_h):
+            vs = "较上窗高度 %d→%d" % (int(prev_h), int(r["height"]))
+        elif int(r["height"]) < int(prev_h):
+            vs = "较上窗高度回落 %d→%d" % (int(prev_h), int(r["height"]))
+        else:
+            vs = "较上窗续封 高度%d" % int(r["height"])
+        px = "无" if r["px"] is None else "%.3f" % fnum(r["px"])
+        hi = "无" if r["high"] is None else "%.3f" % fnum(r["high"])
+        up = "无" if not r["up_px"] else "%.3f" % fnum(r["up_px"])
+        log.info("[接回观察] %s 涨停 %s 高度=%d 现价=%s 最高=%s 涨停价=%s 涨幅=%s %s"
+                 % (tag, _obs_stock_label(r["code"], stocks_meta), r["height"],
+                    px, hi, up, _obs_fmt_pct(r["ret"]), vs))
+
+
+def _obs_log_opened_rows(tag, sector, opened):
+    if not opened:
+        log.info("[接回观察] %s %s 触板未封：无" % (tag, sector or ""))
+        return
+    log.info("[接回观察] %s %s 触板未封 %d只（最高价触及涨停，现价已打开）"
+             % (tag, sector or "", len(opened)))
+    for code, nm, ret, px, hi in opened:
+        label = ("%s %s" % (code, nm)) if nm else str(code)
+        px_s = "无" if px is None else "%.3f" % fnum(px)
+        hi_s = "无" if hi is None else "%.3f" % fnum(hi)
+        log.info("[接回观察] %s 开板 %s 现价=%s 最高=%s 涨幅=%s"
+                 % (tag, label, px_s, hi_s, _obs_fmt_pct(ret)))
+
+
+def _obs_log_limit_changes(tag, sector, cur_map, prev_map, stocks_meta):
+    if prev_map is None:
+        log.info("[接回观察] %s %s 涨停变化：当日首窗，无上一窗可比" % (tag, sector or ""))
+        return
+    cur_map = cur_map or {}
+    prev_map = prev_map or {}
+    new_codes = [c for c in cur_map if c not in prev_map]
+    gone_codes = [c for c in prev_map if c not in cur_map]
+    up_codes = [c for c in cur_map if c in prev_map and int(cur_map[c]) > int(prev_map[c])]
+    down_codes = [c for c in cur_map if c in prev_map and int(cur_map[c]) < int(prev_map[c])]
+    same_n = sum(1 for c in cur_map if c in prev_map and int(cur_map[c]) == int(prev_map[c]))
+
+    def _labs(codes):
+        if not codes:
+            return "无"
+        return "、".join(_obs_stock_label(c, stocks_meta) for c in codes)
+
+    log.info("[接回观察] %s %s 较上窗：新封%d %s；开板%d %s；高度上升%d %s；高度回落%d %s；续封且高度不变%d"
+             % (tag, sector or "",
+                len(new_codes), _labs(sorted(new_codes)),
+                len(gone_codes), _labs(sorted(gone_codes)),
+                len(up_codes), _labs(sorted(up_codes)),
+                len(down_codes), _labs(sorted(down_codes)),
+                same_n))
+
+
+def _obs_prev_book():
+    day = today_str()
+    book = STATE.get("obs_win_prev")
+    if not isinstance(book, dict) or book.get("day") != day:
+        book = {"day": day, "sectors": {}, "sessions": {}, "holdings": {}}
+        STATE["obs_win_prev"] = book
+    book.setdefault("sectors", {})
+    book.setdefault("sessions", {})
+    book.setdefault("holdings", {})
+    return book
+
+
+def _obs_log_sector_l2(hm, sector, sec, snaps, params):
+    """板块当日累计大单的本窗增量。只给日志，不改卖出会话的 L2 锚点。"""
+    book = _obs_prev_book()
+    rec = book["sectors"].setdefault(sector, {})
+    cum = _obs_sector_l2_cum(sec, snaps, params)
+    if cum is None:
+        if _engine_is_backtest() is True or STATE.get("l2_api_missing"):
+            why = "回测无 get_individual_transaction"
+        else:
+            why = "本窗逐笔未取到"
+        log.info("[接回观察] %s %s 本窗L2大单净额不可用（%s）" % (hm, sector, why))
+        rec["l2_ok"] = False
+        return
+    if not rec.get("l2_set"):
+        rec["l2_set"] = True
+        rec["l2_cum"] = dict(cum)
+        rec["l2_prev_net"] = None
+        rec["l2_ok"] = True
+        log.info("[接回观察] %s %s 本窗L2首窗仅建锚点：当日累计大单买%s 卖%s 净额%s；本窗净额尚未形成"
+                 % (hm, sector, _obs_fmt_amt(cum.get("buy")), _obs_fmt_amt(cum.get("sell")),
+                    _obs_fmt_amt(fnum(cum.get("buy")) - fnum(cum.get("sell")))))
+        return
+    prev = rec.get("l2_cum") or {"buy": 0.0, "sell": 0.0}
+    buy = fnum(cum.get("buy")) - fnum(prev.get("buy"))
+    sell = fnum(cum.get("sell")) - fnum(prev.get("sell"))
+    net = buy - sell
+    prev_net = rec.get("l2_prev_net")
+    if prev_net is None:
+        vs = "上一有效窗无净额"
+    else:
+        vs = "上窗净额%s，差额%s" % (_obs_fmt_amt(prev_net), _obs_fmt_amt(net - fnum(prev_net)))
+        if fnum(prev_net) < 0 <= net:
+            vs += "，本窗由负转正"
+        elif fnum(prev_net) > 0 >= net and net < 0:
+            vs += "，本窗由正转负"
+    log.info("[接回观察] %s %s 本窗大单买%s 卖%s 净额%s（%s）"
+             % (hm, sector, _obs_fmt_amt(buy), _obs_fmt_amt(sell), _obs_fmt_amt(net), vs))
+    rec["l2_cum"] = dict(cum)
+    rec["l2_prev_net"] = net
+    rec["l2_ok"] = True
+
+
+def _obs_log_sector_window(hm, sector, sec, snaps, prev_closes, stocks_meta, params):
+    """一个板块一个 15 分钟窗口的热度、涨停明细和相对上一窗变化。"""
+    book = _obs_prev_book()
+    prev = book["sectors"].get(sector) or {}
+    same_day_prev = prev if prev.get("hm") else None
+    limit_map = _obs_sector_limit_stock_map(sec, snaps, prev_closes, stocks_meta)
+    heights = sorted((int(h) for h in limit_map.values()), reverse=True)
+    max_h = heights[0] if heights else 0
+    second_h = heights[1] if len(heights) > 1 else 0
+    sb = sector_bar(sec, snaps, prev_closes)
+    sec_ret = sb["ret"] if sb else None
+    breadth = _obs_sector_quote_breadth(sec, snaps, prev_closes, stocks_meta)
+    ladder = "、".join(str(h) for h in heights) if heights else "无"
+    prev_ret = None if not same_day_prev else same_day_prev.get("ret")
+    prev_n = None if not same_day_prev else same_day_prev.get("limit_n")
+    prev_max = None if not same_day_prev else same_day_prev.get("max_h")
+    prev_second = None if not same_day_prev else same_day_prev.get("second_h")
+    prev_map = None if not same_day_prev else (same_day_prev.get("limit_map") or {})
+    log.info("[接回观察] %s 板块窗 %s 等权涨幅%s（较上窗%s） 有效成分%d/%d 涨%d 跌%d 平%d 缺行情%d"
+             % (hm, sector, _obs_fmt_pct(sec_ret), _obs_fmt_pp_delta(sec_ret, prev_ret),
+                breadth["quoted"], breadth["members"], breadth["up"], breadth["down"],
+                breadth["flat"], breadth["missing"]))
+    if sb:
+        log.info("[接回观察] %s 板块窗 %s 等权实体%s 上影%s 下影%s 上影/实体=%.2f %s 质量分%.3f"
+                 % (hm, sector, _obs_fmt_pct(sb.get("body")), _obs_fmt_pct(sb.get("upper")),
+                    _obs_fmt_pct(sb.get("lower")), fnum(sb.get("uob")),
+                    "阳线" if sb.get("yang") else "阴线", fnum(sb.get("mass"))))
+    else:
+        log.info("[接回观察] %s 板块窗 %s 等权K线不足（有效成分少于3只）" % (hm, sector))
+    log.info("[接回观察] %s 板块窗 %s 涨停%d只（较上窗%s） 最高板%d（较上窗%s） 次高板%d（较上窗%s） 高度列表=%s"
+             % (hm, sector, len(limit_map), _obs_fmt_int_delta(len(limit_map), prev_n),
+                max_h, _obs_fmt_int_delta(max_h, prev_max),
+                second_h, _obs_fmt_int_delta(second_h, prev_second), ladder))
+    _obs_log_limit_changes(hm, sector, limit_map, prev_map, stocks_meta)
+    _obs_log_limit_stock_rows(hm, sector, limit_map, snaps, prev_closes, stocks_meta, prev_map)
+    _obs_log_opened_rows(hm, sector, breadth.get("opened") or [])
+    _obs_log_sector_l2(hm, sector, sec, snaps, params)
+    for code, meta in (STATE.get("obs_holdings") or {}).items():
+        if meta.get("sector") != sector:
+            continue
+        b = bar_from_snap(snaps.get(code), prev_closes.get(code))
+        ret = None if not b else b.get("ret")
+        hold_prev = (book.get("holdings") or {}).get(code) or {}
+        prev_code_ret = hold_prev.get("ret") if hold_prev.get("day") == today_str() else None
+        sealed = code in limit_map
+        height = limit_map.get(code)
+        log.info("[接回观察] %s 观察持仓 %s 板块=%s 买入日=%s 涨幅%s（较上窗%s） 现价=%s %s"
+                 % (hm, _obs_stock_label(code, stocks_meta), sector, meta.get("buy_date") or "无",
+                    _obs_fmt_pct(ret), _obs_fmt_pp_delta(ret, prev_code_ret),
+                    "无" if not b else "%.3f" % fnum(b.get("c")),
+                    ("仍涨停 高度=%s" % height) if sealed else "未涨停"))
+        book["holdings"][code] = {"day": today_str(), "ret": ret, "hm": hm}
+    rec = book["sectors"].setdefault(sector, {})
+    rec.update({
+        "hm": hm, "ret": sec_ret, "limit_n": len(limit_map),
+        "max_h": max_h, "second_h": second_h, "limit_map": dict(limit_map),
+    })
+
+
+def _obs_log_session_ref(sess):
+    p = STATE.get("params") or {}
+    stocks_meta = p.get("stocks") or {}
+    ref = sess.get("ref_stock_heights") or {}
+    log.info("[接回观察] 卖出参照 %s %s 买入日最高板=%s 次高板=%s 参照涨停%d只"
+             % (sess.get("code"), sess.get("sector"),
+                sess.get("ref_max_h") if sess.get("ref_max_h") is not None else "无",
+                sess.get("ref_second_h") if sess.get("ref_second_h") is not None else "无",
+                len(ref)))
+    if not ref:
+        log.info("[接回观察] 卖出参照 %s 买入日涨停明细：无" % sess.get("code"))
+        return
+    items = sorted(ref.items(), key=lambda kv: (-int(kv[1] or 0), kv[0]))
+    for code, height in items:
+        log.info("[接回观察] 卖出参照涨停 %s 高度=%s"
+                 % (_obs_stock_label(code, stocks_meta), height))
+
+
+def _obs_log_session_window(hm, sess, promos, win, code_ret, sec_ret, snaps, prev_closes,
+                            stocks_meta, height_ok, l2_flip_ok, l2_two_buy_ok, l2_pullback_ok,
+                            l2_net_ok, price_recover, can_establish):
+    book = _obs_prev_book()
+    key = "%s|%s|%s" % (sess.get("code"), sess.get("sell_date"), sess.get("sell_reason") or "")
+    prev = (book.get("sessions") or {}).get(key) or {}
+    prev_code = prev.get("code_ret") if prev.get("day") == today_str() else None
+    code = sess.get("code")
+    b = bar_from_snap(snaps.get(code), prev_closes.get(code))
+    log.info("[接回观察] %s 跟踪会话 %s 板块=%s 卖出日=%s 卖因=%s 剩余观察日=%s"
+             % (hm, _obs_stock_label(code, stocks_meta), sess.get("sector"),
+                sess.get("sell_date"), sess.get("sell_reason") or "无",
+                sess.get("days_left")))
+    log.info("[接回观察] %s 跟踪会话 %s 个股涨幅%s（较上窗%s） 现价=%s 板块涨幅%s 启动时个股=%s 启动时板块=%s"
+             % (hm, code, _obs_fmt_pct(code_ret), _obs_fmt_pp_delta(code_ret, prev_code),
+                "无" if not b else "%.3f" % fnum(b.get("c")),
+                _obs_fmt_pct(sec_ret),
+                _obs_fmt_pct(sess.get("obs_start_code_ret")),
+                _obs_fmt_pct(sess.get("obs_start_sector_ret"))))
+    log.info("[接回观察] %s 跟踪会话 %s 高度标签=%s 买入日最高板=%s 次高板=%s 会话已见高度=%s"
+             % (hm, code, sess.get("height_tag") or "无",
+                sess.get("ref_max_h") if sess.get("ref_max_h") is not None else "无",
+                sess.get("ref_second_h") if sess.get("ref_second_h") is not None else "无",
+                "、".join(str(h) for h in (sess.get("ladder_cum") or [])) or "无"))
+    if promos:
+        bits = []
+        for pcode, rh, ch in promos:
+            bits.append("%s %s→%s" % (_obs_stock_label(pcode, stocks_meta), rh, ch))
+        log.info("[接回观察] %s 跟踪会话 %s 连板晋级%d只：%s"
+                 % (hm, code, len(promos), "；".join(bits)))
+    else:
+        log.info("[接回观察] %s 跟踪会话 %s 连板晋级：无" % (hm, code))
+    ref = sess.get("ref_stock_heights") or {}
+    broken = []
+    held = []
+    for pcode, rh in ref.items():
+        bb = bar_from_snap(snaps.get(pcode), prev_closes.get(pcode))
+        nm = _obs_stock_name(pcode, stocks_meta)
+        sealed = bool(bb) and is_limit_up(bb.get("pc"), bb["c"], bb["c"], pcode, nm, bb.get("up_px"))
+        if sealed:
+            ch = _obs_lianban_height(pcode, nm)
+            held.append("%s 参照%s 现高度%s 涨幅%s" % (
+                _obs_stock_label(pcode, stocks_meta), rh, ch,
+                _obs_fmt_pct(None if not bb else bb.get("ret"))))
+        else:
+            broken.append("%s 参照高度%s 现涨幅%s" % (
+                _obs_stock_label(pcode, stocks_meta), rh,
+                _obs_fmt_pct(None if not bb else bb.get("ret"))))
+    log.info("[接回观察] %s 跟踪会话 %s 参照股仍涨停%d只：%s"
+             % (hm, code, len(held), "；".join(held) if held else "无"))
+    log.info("[接回观察] %s 跟踪会话 %s 参照股已开板%d只：%s"
+             % (hm, code, len(broken), "；".join(broken) if broken else "无"))
+    log.info("[接回观察] %s 跟踪会话 %s 价格：见过回落=%s 个股最低=%s 板块最低=%s 已收回=%s 收回时个股=%s 收回时板块=%s 回调中=%s 本窗收回条件=%s"
+             % (hm, code,
+                "是" if sess.get("low_seen") else "否",
+                _obs_fmt_pct(sess.get("low_code_pct")),
+                _obs_fmt_pct(sess.get("low_sector_ret")),
+                "是" if sess.get("price_recovered") else "否",
+                _obs_fmt_pct(sess.get("recover_code_pct")),
+                _obs_fmt_pct(sess.get("recover_sector_ret")),
+                "是" if sess.get("in_pullback") else "否",
+                "是" if price_recover else "否"))
+    if win is None:
+        if _engine_is_backtest() is True or STATE.get("l2_api_missing"):
+            why = "回测无 get_individual_transaction"
+        else:
+            why = "本窗逐笔未取到"
+        log.info("[接回观察] %s 跟踪会话 %s 判定用L2不可用（%s）；回测放行=%s"
+                 % (hm, code, why, "是" if _obs_l2_relax() else "否"))
+    elif win.get("anchor_only"):
+        log.info("[接回观察] %s 跟踪会话 %s 判定用L2首窗仅建锚点，本窗净额不参与转正"
+                 % (hm, code))
+    else:
+        prev_net = prev.get("win_net") if prev.get("day") == today_str() else None
+        log.info("[接回观察] %s 跟踪会话 %s 判定用本窗大单买%s 卖%s 净额%s 上窗净额=%s"
+                 % (hm, code, _obs_fmt_amt(win.get("buy")), _obs_fmt_amt(win.get("sell")),
+                    _obs_fmt_amt(win.get("net")),
+                    "无" if prev_net is None else _obs_fmt_amt(prev_net)))
+    log.info("[接回观察] %s 跟踪会话 %s 本窗条件 高度晋级=%s 两窗大单买大于卖=%s 本窗净额非负=%s 价格收回=%s 回调窗大单=%s 合计=%s 已记成立=%s"
+             % (hm, code,
+                "过" if height_ok else "未过",
+                "过" if l2_two_buy_ok else "未过",
+                "过" if l2_net_ok else "未过",
+                "过" if price_recover else "未过",
+                "过" if l2_pullback_ok else "未过",
+                "成立" if can_establish else "未成立",
+                "是" if sess.get("rebuy_logged") else "否"))
+    book["sessions"][key] = {
+        "day": today_str(), "hm": hm, "code_ret": code_ret,
+        "win_net": None if (not win or win.get("anchor_only")) else win.get("net"),
+    }
+
+
 def _obs_is_15m_slot(hm):
     try:
         h, m = [int(x) for x in hm.split(":")]
@@ -5143,7 +5558,18 @@ def obs_tick_15m(context, hm, force=False):
             codes.extend(sec.get("codes") or [])
     for s in active:
         codes.append(s.get("code"))
+    for c in (STATE.get("obs_holdings") or {}):
+        codes.append(c)
     snaps = get_snaps(list(dict.fromkeys(codes)))
+
+    for name in sorted(hold_secs):
+        sec = sectors.get(name)
+        if not sec:
+            continue
+        try:
+            _obs_log_sector_window(hm, name, sec, snaps, prev_closes, stocks_meta, p)
+        except Exception as e:
+            log.info("[接回观察] %s 板块窗明细打印失败 %s：%s" % (hm, name, e))
 
     for sess in active:
         sec = sectors.get(sess.get("sector"))
@@ -5151,7 +5577,7 @@ def obs_tick_15m(context, hm, force=False):
             continue
         code = sess.get("code")
         hs = _obs_sector_limit_heights(sec, snaps, prev_closes, stocks_meta)
-        tag, _promos = _obs_eval_height_tag(sess, sec, snaps, prev_closes, stocks_meta)
+        tag, promos = _obs_eval_height_tag(sess, sec, snaps, prev_closes, stocks_meta)
         sess["height_tag"] = tag
         ladder = sess.setdefault("ladder_cum", [])
         for h in hs:
@@ -5287,6 +5713,14 @@ def obs_tick_15m(context, hm, force=False):
                      % (code, sess.get("sector"), hm, tag, OBS_RECOVER_BUMP))
             if REBUY_OBS_AUTO_ORDER:
                 log.info("[接回观察] REBUY_OBS_AUTO_ORDER=True 但未实现自动接回单（请手工）")
+
+        try:
+            _obs_log_session_window(
+                hm, sess, promos, win, code_ret, sec_ret, snaps, prev_closes, stocks_meta,
+                height_ok, l2_flip_ok, l2_two_buy_ok, l2_pullback_ok, l2_net_ok,
+                price_recover, can_establish)
+        except Exception as e:
+            log.info("[接回观察] %s 跟踪会话明细打印失败 %s：%s" % (hm, code, e))
 
         if win_net is not None and not win_anchor:
             sess["prev_window_net"] = win_net
@@ -6756,6 +7190,7 @@ def _roll_trading_day():
     STATE["a_exec_cache"] = {}
     STATE["obs_last_slot"] = None
     STATE["obs_height_close_done"] = None
+    STATE["obs_win_prev"] = {}
     STATE["_bt_l2_pass_logged"] = {}
     try:
         g.orders = 0
