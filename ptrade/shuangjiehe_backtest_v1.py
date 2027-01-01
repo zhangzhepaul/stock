@@ -102,7 +102,6 @@ ACCEL_BUY_ENABLE = True
 ACCEL_LOOKBACK = 4
 ACCEL_NEED = 3
 ACCEL_REQUIRE_LAST = True
-ACCEL_INDEX_RET_MIN = 0.01      # 加速买指数门：现价/昨收 - 1 须 ≥ 1%；不作用于 14:00 常规买
 ACCEL_INDEX_PREV_TOL = 0.02     # 快照昨收与收盘序列末日允许的价格误差；对不上则本档指数门不通过
 PRIOR_A_BLOCKS_ACCEL = True     # T-1/T-2 已买入A，且该日上证+深证收盘都阳、上影÷实体<0.55 → 禁加速买
 PRIOR_A_BLOCKS_REGULAR = False  # T-1/T-2 已买入A → 是否禁常规买（默认不禁）
@@ -5873,13 +5872,13 @@ def _accel_index_series_ok(code, snap_prev):
 
 
 def accel_index_gate(hm):
-    """加速买指数门：上证、深证都要站上含当日的 MA5，且相对昨收上涨不少于 1%。
+    """加速买指数门：上证、深证都要站上含当日的 MA5。
 
     5 日线与策略现用算法相同：m5 = (sum(前4日收盘) + 现价) / 5。
     站上指现价严格高于这条 MA5。MA5 只用停在上一交易日、不含今日的收盘序列。
     行情序列取不到时才用参数包，且须确认 last_data_date 等于上一交易日、
     closes[-1] 与快照昨收一致。对不上、缺上一交易日或序列含今日，该指数门不通过。
-    涨幅昨收与 MA5 所用昨收必须是同一天。不使用替代指数。不作用于 14:00 常规买。
+    不使用替代指数。不作用于 14:00 常规买。
     返回 (ok, reason)。
     """
     snaps = get_snaps(["000001.SS", "399001.SZ"])
@@ -5924,18 +5923,15 @@ def accel_index_gate(hm):
         m5 = (sum(closes[-4:]) + px) / 5.0
         ret = px / prev - 1.0
         above = px > m5
-        enough = ret >= ACCEL_INDEX_RET_MIN
         log.info("[加速买 %s] 指数门 %s：现价%.3f 昨收%.3f(%s) 涨幅%+.2f%% MA5=%.3f "
-                 "序列截止日%s 前4收盘=%s 站上=%s 涨够1%%=%s"
+                 "序列截止日%s 前4收盘=%s 站上=%s"
                  % (hm, name, px, prev, prev_src, ret * 100.0, m5,
                     cutoff, prev4_txt,
-                    "是" if above else "否", "是" if enough else "否"))
+                    "是" if above else "否"))
         if not above:
             fails.append("%s未站上MA5" % name)
-        if not enough:
-            fails.append("%s涨幅不足1%%" % name)
     if not fails:
-        log.info("[加速买 %s] 指数门通过：上证、深证均站上MA5且涨够1%%" % hm)
+        log.info("[加速买 %s] 指数门通过：上证、深证均站上MA5" % hm)
         return True, "指数门通过"
     reason = "；".join(fails)
     log.info("[加速买 %s] 指数门未过，本档不开：%s" % (hm, reason))
