@@ -15,6 +15,8 @@
 
 回测用法：Ptrade 分钟频率、上传 board_map.json / daily_params.json，
 TRADE_ENABLE 可先 False 对日志，再 True 下单。
+每次回测启动都会丢掉研究目录里上一轮留下的持仓台账和 a_pass 历史；
+研究界面删不掉、改不动这两个文件时，也不必先手工清空。实盘仍读回台账。
 """
 
 _DOC_ORIG_V2 = """双思路融合版（A 为主 + B 市场气氛加速确认）
@@ -3305,6 +3307,27 @@ def load_ledger():
         return {}
 
 
+def _backtest_discard_prior_research():
+    """回测每次启动都是新账户，不沿用上一轮研究目录残留。
+
+    Ptrade 研究界面经常删不掉、改不动 position_ledger.json / a_pass_day.json。
+    这里不读旧文件，并尽量覆盖写成空。实盘和模拟盘要跨日保留台账，不走这里。
+    is_trade 判断不出是否回测时也不动文件，避免误清空实盘。
+    """
+    if _engine_is_backtest() is not True:
+        return False
+    STATE["bt_fresh_state"] = True
+    STATE["a_pass_hist_mem"] = {}
+    STATE["positions"] = {}
+    STATE["ledger_state"] = "ok"
+    ledger_ok = save_ledger()
+    hist_ok = research_write_json(A_PASS_DAY_FILE, {"days": {}})
+    log.info("[启动] 回测按新账户启动，已丢弃上一轮台账（文件覆盖%s）和买入历史（文件覆盖%s）"
+             % ("成功" if ledger_ok else "失败，本次仍按空仓",
+                "成功" if hist_ok else "失败，本次仍不读旧记录"))
+    return True
+
+
 def save_ledger():
     """直接覆盖写台账（Ptrade 禁 os，无法 os.replace / 删 .tmp，故不走临时文件）。
 
@@ -5516,6 +5539,13 @@ def eval_a_executable(hm=None):
 
 
 def _load_a_pass_history():
+    # 回测重跑时旧文件可能改不动；本次运行只认启动后写入的内存记录
+    if STATE.get("bt_fresh_state"):
+        mem = STATE.get("a_pass_hist_mem") or {}
+        out = {}
+        for k, v in mem.items():
+            out[str(k)] = bool(v)
+        return out
     raw = research_read_json(A_PASS_DAY_FILE)
     if not isinstance(raw, dict):
         return {}
@@ -5535,6 +5565,8 @@ def _save_a_pass_day_today():
     if len(keys) > 40:
         for k in keys[:-40]:
             norm.pop(k, None)
+    if STATE.get("bt_fresh_state"):
+        STATE["a_pass_hist_mem"] = dict(norm)
     research_write_json(A_PASS_DAY_FILE, {"days": norm, "updated": today_str()})
 
 
@@ -6501,6 +6533,8 @@ def initialize(context):
     STATE["no_rebuy"] = {}
     STATE["ledger_warned"] = False
     STATE["board_map"] = None
+    STATE["bt_fresh_state"] = False
+    STATE["a_pass_hist_mem"] = {}
     STATE["need_market_rebuild"] = False
     STATE["hist_blocked"] = False
     STATE["hist_block_logged"] = False
@@ -6565,8 +6599,10 @@ def initialize(context):
             log.error("[启动] 仍挂定时任务：今日不开仓，但持仓台账照常判卖（打股到期必清）")
     STATE["in_init"] = False
 
-    # 跨日持仓台账：先读研究环境文件；券商持仓的收入放到 before_trading_start
-    STATE["positions"] = load_ledger()
+    # 回测：丢掉上一轮研究目录残留，避免重跑仍显示旧持仓、当日已买
+    # 实盘/模拟盘：先读研究环境台账；券商持仓的收入放到 before_trading_start
+    if not _backtest_discard_prior_research():
+        STATE["positions"] = load_ledger()
     _set_universe()
 
     for _hhmm in FUSION_SCHEDULE_HHMM:
