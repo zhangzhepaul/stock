@@ -5,7 +5,7 @@
   · 回测无快照：5 分钟路径（规则C / 速判全池 / 加速买A选股 / 加速买B板块统计）
     在 get_snapshot 缺失或为空时，改用 get_history 拼当日 OHLC，与 14:00 早判同一条取数
   · 回测无 L2：即使平台仍挂着 get_individual_transaction 也视为不可用；
-    买入路径上依赖 L2/逐笔的门槛按「通过」处理并打 [回测L2放行] 日志。
+    买入路径上依赖 L2/逐笔的门槛按「通过」处理，启动/当日只记一条说明，不逐板逐股刷放行日志。
     不每个 5 分钟档重探，14:45 也不用逐笔扫全池
   · 板块连板高度、15 分钟窗口观察、卖出后 3 个交易日接回观察（只记录，不自动下接回单）
   · 手工买入纳入观察（adopt_broker_positions / 台账登记时挂接）
@@ -413,12 +413,8 @@ def _obs_l2_relax():
 
 
 def _log_backtest_l2_pass(label):
-    key = today_str() + "|" + label
-    book = STATE.setdefault("_bt_l2_pass_logged", {})
-    if key in book:
-        return
-    book[key] = True
-    log.info("[回测L2放行] %s：无 L2 数据，该条件按通过处理" % label)
+    """回测缺 L2 时静默放行。启动/当日说明由 _mark_backtest_l2_unavailable 打一次。"""
+    return
 
 
 def sector_fund_buy(sec, snaps, params):
@@ -5871,6 +5867,9 @@ def _accel_index_series_ok(code, snap_prev):
     return out
 
 
+ACCEL_INDEX_GATE_ENABLE = False  # 临时关闭加速买指数门（含 MA5）；1% 涨幅门保持关闭
+
+
 def accel_index_gate(hm):
     """加速买指数门：上证、深证都要站上含当日的 MA5。
 
@@ -5879,8 +5878,11 @@ def accel_index_gate(hm):
     行情序列取不到时才用参数包，且须确认 last_data_date 等于上一交易日、
     closes[-1] 与快照昨收一致。对不上、缺上一交易日或序列含今日，该指数门不通过。
     不使用替代指数。不作用于 14:00 常规买。
+    ACCEL_INDEX_GATE_ENABLE=False 时本门临时关闭，加速买不因未站上 MA5 跳过下单。
     返回 (ok, reason)。
     """
+    if not ACCEL_INDEX_GATE_ENABLE:
+        return True, "指数门临时关闭"
     snaps = get_snaps(["000001.SS", "399001.SZ"])
     fails = []
     for code, name in (("000001.SS", "上证"), ("399001.SZ", "深证")):
