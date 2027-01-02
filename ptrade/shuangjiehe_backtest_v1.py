@@ -2,10 +2,10 @@
 """双结合实盘版（底稿：双思路融合 user_strategy_v2）
 
 实盘（is_trade() 为真）走：
-  · 当日行情只认 get_snapshot，不用历史 K 线补快照
-  · 买入和观察都核验 L2 / 逐笔；主力净流入、净额比上穿按原条件
+  · 当日行情只认 get_snapshot，不用历史 K 线补快照；指数也不退回分钟/日线，也不拿沪深300/深证综指代替
+  · 买入和观察都核验 L2 / 逐笔；主力净流入、净额比上穿按原条件。L2 缺失时不改走快照金额
   · 加速买指数门打开：上证、深证都须站上含当日 MA5，且相对昨收涨不少于 1%
-  · TRADE_ENABLE=True 时向券商下单；持仓台账和观察状态跨日、重启后读回
+  · TRADE_ENABLE=True 时向券商真实下单；持仓台账、观察状态和当日卖出/早判/订单计数跨日、重启后读回
 
 观察从买入当天开始，不只在卖出后才开始：
   · 策略买入或手工买入纳入台账时，立刻开持仓观察会话
@@ -15,7 +15,7 @@
 
 回测回退仍留在同一文件，仅当 is_trade() 为假时启用：
 快照缺失时用 get_history 补当日 OHLC；无 L2 时买入门槛放行。
-回测启动会丢掉研究目录里上一轮的持仓台账、a_pass 历史和观察状态。
+回测启动会丢掉研究目录里上一轮的持仓台账、a_pass 历史、观察状态和当日盘中状态。
 实盘仍读回这些文件。
 
 用法：Ptrade 分钟频率，上传 board_map.json / daily_params.json。
@@ -41,8 +41,8 @@ _DOC_ORIG_V2 = """双思路融合版（A 为主 + B 市场气氛加速确认）
   · 接回用买入日 D 历史 O/C 实体中位 + 14:50 现价；打股接回 exit_date=D+2
   · 可买：板块 ETF + 上证(600/601/603/605)/深证(000/001/002/003)/创业板(300/301)；禁 688/北交所
 
-实盘纸上模拟：TRADE_ENABLE=False（跑全流程、记台账/日志，不向券商下单）。
-确认收益稳定后，再把 TRADE_ENABLE 改 True 并重新保存策略。
+当前下单开关：TRADE_ENABLE=True，实盘向券商真实下单。
+若改回 False，则只跑信号、台账和日志，不向券商下单。
 """  # noqa: E501 — _DOC_ORIG_V2 仅留档对照，不参与运行
 
 import json
@@ -92,6 +92,7 @@ BOARD_MAP_FILE = "board_map.json"         # 静态成分表（主链路，偶尔
 FUND_YEST_FILE = "fund_ratio_yest.json"   # 策略尾盘自写：次日 amt_ratio_prev
 POSITION_LEDGER_FILE = "position_ledger.json"   # 研究环境下的跨日持仓台账
 OBS_STATE_FILE = "obs_state.json"              # 持仓观察 / 卖出后跟踪，重启读回
+INTRADAY_STATE_FILE = "intraday_state.json"    # 当日卖出/早判/接回/订单计数，盘中重启读回
 HIST_DAYS = 30                            # 自建均线/等权序列拉取天数
 HIST_FQ = "pre"                           # 个股/ETF 日线前复权，避免除权除息扭曲均线
 REBUILD_MAX_DROP = 0.05                   # 行情自建缺数据个股超过此比例 → 保留现有参数包
@@ -230,6 +231,7 @@ STATE = {"fund_src": None, "snap_logged": False,
          "obs_last_slot": None,
          "obs_win_prev": {},       # 逐窗日志用的上一窗板块/会话快照，只给打印，不参与判定
          "obs_height_close_done": None,  # YYYYMMDD 买入日收盘梯队是否已记
+         "early_gate": None,       # (YYYYMMDD, 是否过闸)；盘中重启读回
          }
 
 
@@ -400,6 +402,14 @@ def _engine_is_backtest():
         return not bool(is_trade())
     except Exception:
         return None
+
+
+def _is_live():
+    """实盘/模拟盘：is_trade() 为真。判断失败不当成实盘。"""
+    try:
+        return bool(is_trade())
+    except Exception:
+        return False
 
 
 def _buy_path_l2_relax():
@@ -1995,7 +2005,7 @@ def get_fund(code, snaps, params):
             _l2_note("l2_failed", code,
                      "[资金流] %s 快照有成交但未拉到逐笔，该股本时点资金流记为不可用" % code)
 
-    if STATE.get("l2_api_missing"):
+    if STATE.get("l2_api_missing") and not _is_live():
         v = _snap_fund_amt((snaps or {}).get(code))
         if v is not None:
             if STATE["fund_src"] != "snapshot":
@@ -2166,7 +2176,10 @@ def _backtest_fill_history_snaps(out, codes):
 
 
 def idx_live_bar(code, prev_close, snaps=None):
-    """指数当日 K 线：优先实时快照（与规则C同源），快照不可用再退回分钟线。"""
+    """指数当日 K 线：优先实时快照（与规则C同源）。
+
+    实盘快照不可用时不退回 get_history / 分钟线。回测仍可拼当日 OHLC。
+    """
     if snaps is None:
         snaps = get_snaps([code])
     s = snaps.get(code)
@@ -2180,6 +2193,8 @@ def idx_live_bar(code, prev_close, snaps=None):
             b = bar_from_snap(s, prev_close, abs_body=True)
             if b:
                 return b
+    if _is_live():
+        return None
     return idx_intraday_bar(code, prev_close)
 
 
@@ -2237,13 +2252,15 @@ def sector_fund(sec, snaps, params):
     codes = sec["codes"]
     missed = []
     sk = day + "|sec|" + str(sec.get("name"))
+    live = _is_live()
     for code in codes:
         v, s = get_fund(code, snaps, params)
         if v is None:
             why = (STATE.get("l2_broken") or {}).get(day + "|" + code)
-            if why:
+            # 实盘：成分股 fund 缺失一律计入，不因尚未写入 l2_broken 就跳过
+            if live or why:
                 missed.append(code)
-                if len(missed) > len(codes) * L2_SECTOR_MAX_MISS + 1e-9:
+                if live or len(missed) > len(codes) * L2_SECTOR_MAX_MISS + 1e-9:
                     if sk not in STATE["l2_broken"]:
                         STATE["l2_broken"][sk] = "sector"
                         log.info("[资金流] %s 至少 %d/%d 只成分股逐笔取数失败或超时（%s），"
@@ -2317,8 +2334,13 @@ INDEX_FALLBACK = {"000001.SS": ("000300.SS", "沪深300"),
 
 
 def index_fallback_bar(code):
-    """单个指数快照缺失时取替代指数的当日 K 线 → (bar, 替代代码, 名称)。"""
+    """单个指数快照缺失时取替代指数的当日 K 线 → (bar, 替代代码, 名称)。
+
+    实盘不拿沪深300/深证综指代替上证/深证。
+    """
     alt, name = INDEX_FALLBACK[code]
+    if _is_live():
+        return None, alt, name
     snaps = get_snaps([alt])
     bar = today_index_bar(snaps.get(alt), _param_prev_close(alt))
     if not bar:
@@ -2447,7 +2469,7 @@ def early_judge(hm):
     idx_snaps = get_snaps(["399001.SZ", "000001.SS"])
     sz = idx_live_bar("399001.SZ", sz_prev, idx_snaps)
     sh = idx_live_bar("000001.SS", sh_prev, idx_snaps)
-    if not sz:
+    if not sz and not _is_live():
         alt_bar, alt, alt_name = index_fallback_bar("399001.SZ")
         if alt_bar:
             log.info("[早判 %s] 深证行情缺失，改用%s（%s）代替" % (hm, alt_name, alt))
@@ -2570,21 +2592,26 @@ def brief_judge():
     sz_closes = None
     if bool(sz) != bool(sh):
         code, label = ("000001.SS", "上证") if not sh else ("399001.SZ", "深证")
-        alt_bar, alt, alt_name = index_fallback_bar(code)
-        if alt_bar:
-            log.info("[速判] %s快照缺失，改用%s（%s）代替" % (label, alt_name, alt))
-            if code == "000001.SS":
-                sh = alt_bar
-            else:
-                sz = alt_bar
-                sz_closes = [r[4] for r in hist_bars_done(alt, HIST_DAYS)]
+        if _is_live():
+            log.error("[速判] %s快照缺失，实盘不用替代指数" % label)
         else:
-            log.error("[速判] %s快照缺失，替代指数%s也取不到" % (label, alt_name))
+            alt_bar, alt, alt_name = index_fallback_bar(code)
+            if alt_bar:
+                log.info("[速判] %s快照缺失，改用%s（%s）代替" % (label, alt_name, alt))
+                if code == "000001.SS":
+                    sh = alt_bar
+                else:
+                    sz = alt_bar
+                    sz_closes = [r[4] for r in hist_bars_done(alt, HIST_DAYS)]
+            else:
+                log.error("[速判] %s快照缺失，替代指数%s也取不到" % (label, alt_name))
     rules = market_rules(sh, sz, sz_closes)
     if not sz or not sh:
         miss = "、".join(n for n, b in (("上证", sh), ("深证", sz)) if not b)
+        miss_why = ("%s快照缺失，无法判定规则C" % miss) if _is_live() else (
+            "%s快照与历史K线均缺失，无法判定规则C" % miss)
         return log_decision("不开", "指数行情缺失 → 今天不新开仓",
-                            ["%s快照与历史K线均缺失，无法判定规则C" % miss], None, rules, None)
+                            [miss_why], None, rules, None)
     log.info("[速判] 规则C：%s" % (rules["c_text"] or "未触发（上证%s/深证%s）"
                                    % (uob_txt(sh), uob_txt(sz))))
     log.info("[速判] %s" % rules["b_text"])
@@ -2737,7 +2764,7 @@ def amt_ratio(code, snap=None):
     f = aggregate_l2_fund(code)
     if f is not None and f.get("ratio") is not None:
         return f["ratio"]
-    if not STATE.get("l2_api_missing"):
+    if _is_live() or not STATE.get("l2_api_missing"):
         return None
     s = snap
     if not s:
@@ -2780,7 +2807,8 @@ def pick_candidate_stock(cand, sectors, snaps, p, prev_closes):
         today_r = amt_ratio(code, s)
         prev_r = (stocks.get(code) or {}).get("amt_ratio_prev")
         relax = _buy_path_l2_relax()
-        l2_ok = (src in ("l2", "snapshot") and fund is not None and fund > 0
+        src_ok = (src == "l2") if _is_live() else (src in ("l2", "snapshot"))
+        l2_ok = (src_ok and fund is not None and fund > 0
                  and today_r is not None and prev_r is not None
                  and prev_r <= 0 < today_r)
         if l2_ok:
@@ -2943,6 +2971,7 @@ def try_buy(code, pct_of_total, reason, hm, context=None):
             g.orders = STATE["orders"]
         except Exception:
             pass
+        save_intraday_state()
         log.info("[下单] 买入 %s 约 %.0f 元 限价 %s（%s）" % (code, value, price, reason))
         log.info("[下单] 委托已提交，收盘后请核对成交")
         return price                    # 供卖出栈登记开仓价（委托限价近似）
@@ -3329,14 +3358,25 @@ def _backtest_discard_prior_research():
     STATE["obs_saved_refs"] = {}
     STATE["obs_sessions"] = []
     STATE["obs_height_close_done"] = None
+    STATE["sold_qty_today"] = {}
+    STATE["sold_reason_today"] = {}
+    STATE["rebuy_meta"] = {}
+    STATE["half_rebuy_done"] = False
+    STATE["early_gate"] = None
+    STATE["exit_signaled"] = {}
+    STATE["no_rebuy"] = {}
+    STATE["bought_today"] = False
+    STATE["orders"] = 0
     ledger_ok = save_ledger()
     hist_ok = research_write_json(A_PASS_DAY_FILE, {"days": {}})
     obs_ok = research_write_json(OBS_STATE_FILE, {
         "holdings": {}, "saved_refs": {}, "sessions": [], "height_close_done": None})
-    log.info("[启动] 回测按新账户启动，已丢弃上一轮台账（文件覆盖%s）、买入历史（文件覆盖%s）和观察状态（文件覆盖%s）"
+    intra_ok = research_write_json(INTRADAY_STATE_FILE, {"day": ""})
+    log.info("[启动] 回测按新账户启动，已丢弃上一轮台账（文件覆盖%s）、买入历史（文件覆盖%s）、观察状态（文件覆盖%s）和盘中状态（文件覆盖%s）"
              % ("成功" if ledger_ok else "失败，本次仍按空仓",
                 "成功" if hist_ok else "失败，本次仍不读旧记录",
-                "成功" if obs_ok else "失败，本次仍不读旧观察"))
+                "成功" if obs_ok else "失败，本次仍不读旧观察",
+                "成功" if intra_ok else "失败，本次仍不读旧盘中状态"))
     return True
 
 
@@ -3393,6 +3433,97 @@ def load_obs_state():
              % (len(STATE.get("obs_holdings") or {}),
                 len(STATE.get("obs_sessions") or [])))
     return True
+
+
+def _intraday_payload():
+    eg = STATE.get("early_gate")
+    if isinstance(eg, tuple):
+        eg = [eg[0], eg[1]]
+    return {
+        "day": today_str(),
+        "sold_qty_today": STATE.get("sold_qty_today") or {},
+        "sold_reason_today": STATE.get("sold_reason_today") or {},
+        "rebuy_meta": STATE.get("rebuy_meta") or {},
+        "half_rebuy_done": bool(STATE.get("half_rebuy_done")),
+        "half_rebuy_retry_flat": bool(STATE.get("half_rebuy_retry_flat")),
+        "early_gate": eg,
+        "exit_signaled": STATE.get("exit_signaled") or {},
+        "no_rebuy": STATE.get("no_rebuy") or {},
+        "bought_today": bool(STATE.get("bought_today")),
+        "orders": int(STATE.get("orders") or 0),
+        "buy_oids": STATE.get("buy_oids") or {},
+    }
+
+
+def save_intraday_state():
+    """实盘当日卖出、早判、接回和订单计数落盘。回测不写，避免下一轮读到上一轮。"""
+    if _engine_is_backtest() is True:
+        return False
+    return research_write_json(INTRADAY_STATE_FILE, _intraday_payload())
+
+
+def load_intraday_state():
+    """实盘启动/盘前读回当日盘中状态。不是今天的文件不采用。"""
+    if _engine_is_backtest() is True:
+        return False
+    data = research_read_json(INTRADAY_STATE_FILE)
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("day") or "") != today_str():
+        return False
+    if isinstance(data.get("sold_qty_today"), dict):
+        STATE["sold_qty_today"] = dict(data.get("sold_qty_today") or {})
+    if isinstance(data.get("sold_reason_today"), dict):
+        STATE["sold_reason_today"] = dict(data.get("sold_reason_today") or {})
+    if isinstance(data.get("rebuy_meta"), dict):
+        STATE["rebuy_meta"] = dict(data.get("rebuy_meta") or {})
+    STATE["half_rebuy_done"] = bool(data.get("half_rebuy_done"))
+    STATE["half_rebuy_retry_flat"] = bool(data.get("half_rebuy_retry_flat"))
+    eg = data.get("early_gate")
+    if isinstance(eg, (list, tuple)) and len(eg) >= 2:
+        STATE["early_gate"] = (str(eg[0]), eg[1])
+        try:
+            g.early_gate = STATE["early_gate"]
+        except Exception:
+            pass
+    if isinstance(data.get("exit_signaled"), dict):
+        STATE["exit_signaled"] = dict(data.get("exit_signaled") or {})
+    if isinstance(data.get("no_rebuy"), dict):
+        STATE["no_rebuy"] = dict(data.get("no_rebuy") or {})
+    STATE["bought_today"] = bool(data.get("bought_today"))
+    STATE["orders"] = int(data.get("orders") or 0)
+    try:
+        g.orders = STATE["orders"]
+    except Exception:
+        pass
+    if isinstance(data.get("buy_oids"), dict):
+        STATE["buy_oids"] = dict(data.get("buy_oids") or {})
+    STATE["day_bought"] = bool(STATE.get("positions")) or bool(STATE.get("bought_today"))
+    log.info("[启动] 已读回当日盘中状态：卖出%d 早判=%s 接回=%s 订单%d"
+             % (len(STATE.get("sold_qty_today") or {}),
+                STATE.get("early_gate"),
+                "已完成" if STATE.get("half_rebuy_done") else "未完成",
+                STATE.get("orders") or 0))
+    return True
+
+
+def _clear_intraday_memory():
+    STATE["sold_qty_today"] = {}
+    STATE["sold_reason_today"] = {}
+    STATE["rebuy_meta"] = {}
+    STATE["half_rebuy_done"] = False
+    STATE["half_rebuy_retry_flat"] = False
+    STATE["early_gate"] = None
+    STATE["exit_signaled"] = {}
+    STATE["no_rebuy"] = {}
+    STATE["bought_today"] = False
+    STATE["orders"] = 0
+    STATE["buy_oids"] = {}
+    try:
+        g.early_gate = None
+        g.orders = 0
+    except Exception:
+        pass
 
 
 def _universe_codes():
@@ -3633,8 +3764,8 @@ def adopt_broker_positions(context):
             row["sector"] = row["name"] = sec_nm
         try:
             obs_register_holding(code, sector=sec_nm, manual=True)
-        except Exception:
-            pass
+        except Exception as e:
+            log.info("[接回观察] %s 手工纳入后启动观察失败：%s" % (code, e))
         added.append("%s(%s%s)" % (code, "ETF" if row["kind"] == "etf" else "个股",
                                    "·今日买" if row["open_date"] == today else ""))
     if added:
@@ -3656,7 +3787,6 @@ def reconcile_ledger(context):
     if not pos_map:
         return
     today = today_str()
-    fix_cost = STATE.get("cost_fixed_day") != today
     try:
         pf = getattr(context, "portfolio", None) if context is not None else None
         real = getattr(pf, "positions", None)
@@ -3689,7 +3819,8 @@ def reconcile_ledger(context):
             log.error("[持仓台账] !! %s 台账有仓但券商持仓为 0（买单未成交或已在外部卖出），移除"
                       % code)
             continue
-        if fix_cost and real is not None and hasattr(real, "get"):
+        # 开仓价持续按券商成本校正，直到对上；当天后开的仓也要改。已对齐的不改写。
+        if real is not None and hasattr(real, "get"):
             rp = _broker_pos(real, code)
             cp = fnum(getattr(rp, "cost_basis", None) or getattr(rp, "avg_cost", None) or 0) \
                 if rp is not None else 0.0
@@ -3698,8 +3829,6 @@ def reconcile_ledger(context):
                          % (code, fnum(pos.get("entry_px")), cp))
                 pos["entry_px"] = cp
                 changed = True
-    if fix_cost:
-        STATE["cost_fixed_day"] = today
     if changed:
         save_ledger()
 
@@ -3756,7 +3885,7 @@ def drop_unfilled_buys(context, hm="14:50"):
         pos.pop("buy_cancel_day", None)
         if amt <= 0:
             pos_map.pop(code, None)
-            _after_ledger_removed(code)
+            _after_ledger_removed(code, unfilled=True)
             log.info("[持仓台账 %s] %s 买单未成交已撤，移出台账" % (hm, code))
         else:
             log.info("[持仓台账 %s] %s 买单部分成交 %.0f 股/份，保留台账" % (hm, code, amt))
@@ -3789,6 +3918,7 @@ def follow_eod_sells(context, hm):
 def _follow_eod_sells(context, hm):
     pos_map = STATE.get("positions") or {}
     today = today_str()
+    STATE["exit_minute"] = today + " " + str(hm)[-5:]
     todo = [c for c, ps in pos_map.items()
             if str(ps.get("exit_pending") or "") == today and not ps.get("simulated")]
     if not todo:
@@ -3801,11 +3931,14 @@ def _follow_eod_sells(context, hm):
         if amt is None:
             continue
         if amt <= 0:
+            if not _pending_zero_confirmed(code):
+                continue
             pos_map.pop(code, None)
             _after_ledger_removed(code)
             dirty = True
-            log.info("[持仓台账] %s 卖单已成交（券商持仓为 0），移除" % code)
+            log.info("[持仓台账] %s 卖单已成交（券商持仓连续为 0），移除" % code)
             continue
+        _pending_zero_reset(code)
         tries = int(pos.get("eod_n") or 0) if pos.get("eod_day") == today else 0
         if tries >= EOD_RETRY_MAX:
             continue
@@ -3896,6 +4029,7 @@ def register_buy(code, kind, entry_px, sector=None, etf=None, simulated=False):
         obs_register_holding(code, sector=sector, manual=False)
     except Exception as e:
         log.info("[接回观察] 登记持仓失败：%s" % e)
+    save_intraday_state()
 
 
 def sell_tag(hm=None):
@@ -3908,6 +4042,31 @@ def sell_tag(hm=None):
     if not TRADE_ENABLE:
         return "[卖出·模拟]"
     return "[卖出 %s]" % hm if hm else "[卖出]"
+
+
+def _pending_zero_reset(code):
+    (STATE.get("zero_seen") or {}).pop(code, None)
+
+
+def _pending_zero_confirmed(code):
+    """挂起清仓后：连续 ZERO_CONFIRM_TIMES 分钟读到持仓 0 才确认空仓。
+
+    同一分钟重复读到 0 只计一次。读到非 0 由调用方清零。
+    """
+    zero = STATE.setdefault("zero_seen", {})
+    minute = STATE.get("exit_minute") or datetime.datetime.now().strftime("%Y%m%d %H:%M")
+    n, at = zero.get(code, (0, ""))
+    if at[:8] != minute[:8]:
+        n = 0
+    if at != minute:
+        n += 1
+        zero[code] = (n, minute)
+    if n < ZERO_CONFIRM_TIMES:
+        log.info("[持仓台账] %s 挂起卖单后持仓读到 0（%d/%d），暂不移除台账"
+                 % (code, n, ZERO_CONFIRM_TIMES))
+        return False
+    zero.pop(code, None)
+    return True
 
 
 def held_amount(context, code):
@@ -4554,7 +4713,7 @@ def _check_exits(context, hm, eod=False):
     snaps = get_snaps(list(dict.fromkeys(codes)))
 
     today = today_str()
-    STATE["exit_minute"] = None if eod else today + " " + str(hm)[-5:]
+    STATE["exit_minute"] = today + " " + str(hm)[-5:]
     # 只保留当日的去重标记，避免跨日无限累积
     STATE["exit_signaled"] = {k: v for k, v in STATE["exit_signaled"].items()
                               if k.startswith(today + "|")}
@@ -4581,11 +4740,15 @@ def _check_exits(context, hm, eod=False):
             # 实盘卖单已提交：券商持仓归零才移出台账；仍持有 → 补卖 / 尾盘重判
             amt = held_amount(context, code)
             if amt is not None and amt <= 0:
+                if not _pending_zero_confirmed(code):
+                    continue
                 pos_map.pop(code, None)
                 _after_ledger_removed(code)
                 dirty = True
-                log.info("[持仓台账] %s 卖单已成交（券商持仓为 0），移除" % code)
+                log.info("[持仓台账] %s 卖单已成交（券商持仓连续为 0），移除" % code)
                 continue
+            if amt is not None and amt > 0:
+                _pending_zero_reset(code)
             if amt is None:
                 # 读不到持仓接口 → 不臆测已成交，保留台账下个时点再查
                 log.error("[持仓台账] !! %s 读不到券商持仓，无法确认 %s 卖单；保留台账待下个时点"
@@ -4882,6 +5045,7 @@ def _send_exits(context, hm, eod, actions, replace_codes, pos_map, today, sim, s
                 _mark_sell_sent(code, pos)
             log.info("[持仓台账] %s 清仓委托已提交，券商持仓归零后移除" % code)
         save_ledger()
+    save_intraday_state()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -5001,9 +5165,13 @@ def obs_register_holding(code, sector=None, manual=False):
         return
     sector = sector or _obs_sector_for_code(code)
     if not sector:
+        log.info("[接回观察] %s 板块映射失败，观察未启动" % code)
         return
     prev = (STATE.get("obs_holdings") or {}).get(code) or {}
-    day = prev.get("buy_date") or today_str()
+    pos = (STATE.get("positions") or {}).get(code) or {}
+    ledger_day = str(pos.get("open_date") or "")
+    # 已有观察买入日优先；否则用台账开仓日，避免隔夜纳入/重启补登记写成今天
+    day = prev.get("buy_date") or (ledger_day if ledger_day else today_str())
     STATE.setdefault("obs_holdings", {})[code] = {
         "code": code, "sector": sector, "buy_date": day,
         "max_h": prev.get("max_h"), "second_h": prev.get("second_h"),
@@ -5020,6 +5188,7 @@ def obs_register_holding(code, sector=None, manual=False):
     except Exception as e:
         log.info("[接回观察] 买入后启动观察失败：%s" % e)
     save_obs_state()
+    _obs_replay_slot_if_needed()
 
 
 def obs_release_holding(code):
@@ -5056,17 +5225,20 @@ def obs_release_holding(code):
 
 
 def obs_restore_after_rebuy(code, open_date=None):
-    """接回后观察买入日和买入日梯队跟台账开仓日对齐，不改成接回当天。"""
+    """接回后观察买入日和买入日梯队保持原买入日，不改成接回当天。
+
+    台账里 ETF 开仓日可以改成接回日，观察不跟这个改动。
+    """
     if not code:
         return
     meta = (STATE.get("obs_holdings") or {}).get(code)
     if not meta:
         return
     saved = (STATE.get("obs_saved_refs") or {}).get(code) or {}
-    if open_date:
-        meta["buy_date"] = str(open_date)
-    elif saved.get("buy_date"):
+    if saved.get("buy_date"):
         meta["buy_date"] = saved.get("buy_date")
+    elif open_date:
+        meta["buy_date"] = str(open_date)
     if saved.get("max_h") is not None:
         meta["max_h"] = saved.get("max_h")
     if saved.get("second_h") is not None:
@@ -5097,8 +5269,17 @@ def _obs_sync_from_ledger():
     positions = STATE.get("positions") or {}
     for code, pos in list(positions.items()):
         if code in (STATE.get("obs_holdings") or {}):
-            if not _obs_find_session(code):
+            sess = _obs_find_session(code)
+            if not sess:
                 obs_start_holding_session(code, pos.get("sector") or pos.get("name"))
+            elif sess.get("phase") != "holding":
+                # 台账仍持有时，会话必须回到持仓，即使落盘状态写成了卖出后
+                sess["phase"] = "holding"
+                sess["days_left"] = None
+                sess["sell_date"] = ""
+                sess["pending_sell_reason"] = ""
+                _obs_copy_buy_refs(sess, code)
+                log.info("[接回观察] 台账仍持有 %s，会话改回持仓观察" % code)
             continue
         obs_register_holding(code, sector=pos.get("sector") or pos.get("name"), manual=True)
     for code in list(STATE.get("obs_holdings") or {}):
@@ -5112,12 +5293,38 @@ def _refresh_day_bought():
     STATE["day_bought"] = bool(STATE.get("positions")) or bool(STATE.get("bought_today"))
 
 
-def _after_ledger_removed(code):
+def obs_drop_unfilled(code):
+    """未成交买单移出台账：丢掉观察会话，不转入卖出后 3 日观察。"""
+    if not code:
+        return
+    (STATE.get("obs_holdings") or {}).pop(code, None)
+    STATE["obs_sessions"] = [s for s in (STATE.get("obs_sessions") or [])
+                             if s.get("code") != code]
+    log.info("[接回观察] %s 买单未成交，观察会话已丢弃，不转入卖出后观察" % code)
+    save_obs_state()
+
+
+def _after_ledger_removed(code, unfilled=False):
     try:
-        obs_release_holding(code)
+        if unfilled:
+            obs_drop_unfilled(code)
+        else:
+            obs_release_holding(code)
     except Exception as e:
         log.info("[接回观察] 移出观察持仓失败：%s" % e)
     _refresh_day_bought()
+
+
+def _obs_replay_slot_if_needed():
+    """本档 15 分钟窗已经打过时，后登记的持仓要补打这一窗。"""
+    slot = STATE.get("obs_last_slot")
+    if not slot:
+        return
+    STATE["obs_last_slot"] = None
+    try:
+        obs_tick_15m(None, slot, force=True)
+    except Exception as e:
+        log.info("[接回观察] 补打本档观察窗失败：%s" % e)
 
 
 def obs_close_buy_day_heights():
@@ -6186,7 +6393,14 @@ def eval_b_pass(hm=None, snaps=None, prev_closes=None):
         sh_prev = shp["closes"][-1]
     idx_bar = idx_live_bar("000001.SS", sh_prev, snaps) or bar_from_snap(
         snaps.get("000001.SS"), sh_prev)
-    idx_rise = (idx_bar["ret"] / 100.0) if idx_bar else 0.0
+    if not idx_bar:
+        if _is_live():
+            detail = {"pass": False, "why": "上证快照缺失，B 不通过"}
+            STATE.setdefault("b_pass_cache", {})[hm] = detail
+            return False, detail
+        idx_rise = 0.0
+    else:
+        idx_rise = idx_bar["ret"] / 100.0
 
     stocks_meta = p.get("stocks") or {}
     sector_stats = []
@@ -6763,19 +6977,24 @@ def pick_accel_buy_target(hm):
     sz_closes = None
     if bool(sz) != bool(sh):
         code, label = ("000001.SS", "上证") if not sh else ("399001.SZ", "深证")
-        alt_bar, alt, alt_name = index_fallback_bar(code)
-        if alt_bar:
-            log.info("[加速买选股 %s] %s快照缺失，改用%s（%s）代替，仅用于规则C"
-                     % (hm, label, alt_name, alt))
-            if code == "000001.SS":
-                sh = alt_bar
-            else:
-                sz = alt_bar
-                sz_closes = [r[4] for r in hist_bars_done(alt, HIST_DAYS)]
+        if _is_live():
+            log.info("[加速买选股 %s] %s快照缺失，实盘不用替代指数" % (hm, label))
+        else:
+            alt_bar, alt, alt_name = index_fallback_bar(code)
+            if alt_bar:
+                log.info("[加速买选股 %s] %s快照缺失，改用%s（%s）代替，仅用于规则C"
+                         % (hm, label, alt_name, alt))
+                if code == "000001.SS":
+                    sh = alt_bar
+                else:
+                    sz = alt_bar
+                    sz_closes = [r[4] for r in hist_bars_done(alt, HIST_DAYS)]
     rules = market_rules(sh, sz, sz_closes)
     if not sz or not sh:
         miss = "、".join(n for n, b in (("上证", sh), ("深证", sz)) if not b)
-        log.info("[加速买 %s] 本档不开：%s快照与历史K线均缺失，无法判定规则C" % (hm, miss))
+        miss_why = ("%s快照缺失，无法判定规则C" % miss) if _is_live() else (
+            "%s快照与历史K线均缺失，无法判定规则C" % miss)
+        log.info("[加速买 %s] 本档不开：%s" % (hm, miss_why))
         return None
     if rules["c_status"] == "ban":
         log.info("[加速买 %s] 本档不开：规则C倾向" % hm)
@@ -7096,6 +7315,7 @@ def note_sell_for_rebuy(code, qty, reason, pos_meta=None, full_exit=False):
                                 sell_reason=str(reason or ""))
     except Exception as e:
         log.info("[接回观察] 卖出后继续观察失败：%s" % e)
+    save_intraday_state()
 
 
 def try_half_rebuy(context, hm="14:50"):
@@ -7110,11 +7330,15 @@ def try_half_rebuy(context, hm="14:50"):
     if HALF_REBUY_REQUIRE_FLAT:
         if STATE.get("positions"):
             log.info("[接回 %s] 跳过：台账仍有持仓" % hm)
+            STATE["half_rebuy_retry_flat"] = True
+            save_intraday_state()
             return False
         for code in list(sold_map.keys()):
             amt = held_amount(context, code)
             if amt is not None and amt > 0:
                 log.info("[接回 %s] 跳过：%s 仍持有 %.0f" % (hm, code, amt))
+                STATE["half_rebuy_retry_flat"] = True
+                save_intraday_state()
                 return False
 
     # 只在卖因允许接回的标的里选卖出量最大的一只，避免尾盘另一笔禁接回卖出把打股接回挡掉
@@ -7195,6 +7419,14 @@ def try_half_rebuy(context, hm="14:50"):
     if not px or px <= 0:
         log.info("[接回 %s] 跳过：无现价" % hm)
         return False
+    b_now = bar_from_snap(s)
+    if b_now:
+        nm = ((STATE.get("params") or {}).get("stocks") or {}).get(code) or {}
+        nm = nm.get("name") or ""
+        if is_limit_up(b_now["pc"], b_now["c"], b_now["h"], code, nm, b_now.get("up_px")):
+            log.info("[接回 %s] 跳过：%s 当日 %+.2f%% 已触及涨停，买不进"
+                     % (hm, code, b_now["ret"]))
+            return False
 
     log.info("[接回 %s] ★ 接回 %s 数量%d（卖出%.0f的1/2）原因=%s" % (hm, code, qty, sold_qty, reason))
 
@@ -7230,20 +7462,32 @@ def try_half_rebuy(context, hm="14:50"):
         register_buy(code, kind or "stock", entry_px or px, sector=sector, etf=etf, simulated=True)
         _finalize_pos()
         try:
-            pos = (STATE.get("positions") or {}).get(code) or {}
-            obs_restore_after_rebuy(code, pos.get("open_date"))
+            # 观察买入日用原开仓日；ETF 台账开仓日可以改成接回日，观察不跟
+            obs_restore_after_rebuy(code, open_date)
         except Exception as e:
             log.info("[接回观察] 接回后恢复观察持仓失败：%s" % e)
         STATE["half_rebuy_done"] = True
+        STATE["half_rebuy_retry_flat"] = False
+        save_intraday_state()
         return True
     try:
         if STATE.get("orders", 0) >= MAX_ORDERS_PER_DAY:
             log.info("[接回 %s] 跳过：已达单日上限 %d 次" % (hm, MAX_ORDERS_PER_DAY))
             return False
         limit_px = clamp_limit_px(code, round_limit_px(code, px * (1 + BUY_BUFFER), side="buy"), s)
-        if not order(code, qty, limit_price=limit_px):
+        pf = getattr(context, "portfolio", None) if context is not None else None
+        if pf is None:
+            pf = getattr(g, "portfolio", None)
+        cash = fnum(getattr(pf, "cash", 0)) if pf is not None else 0.0
+        need = float(qty) * float(limit_px or 0)
+        if not limit_px or need <= 0 or cash + 1e-6 < need:
+            log.info("[接回 %s] 跳过：可用资金不足（现金%.0f，接回约需%.0f）" % (hm, cash, need))
+            return False
+        oid = order(code, qty, limit_price=limit_px)
+        if not oid:
             log.error("[接回] %s 委托创建失败（order 未返回订单号），不登记台账" % code)
             return False
+        STATE.setdefault("buy_oids", {})[code] = oid
         STATE["orders"] = STATE.get("orders", 0) + 1
         try:
             g.orders = STATE["orders"]
@@ -7251,17 +7495,72 @@ def try_half_rebuy(context, hm="14:50"):
             pass
         register_buy(code, kind or "stock", entry_px or px, sector=sector, etf=etf, simulated=False)
         _finalize_pos()
+        pos = (STATE.get("positions") or {}).get(code)
+        if pos is not None:
+            pos["buy_oid"] = str(oid)
+            pos["rebuy_hm"] = str(hm)
+            save_ledger()
         try:
-            pos = (STATE.get("positions") or {}).get(code) or {}
-            obs_restore_after_rebuy(code, pos.get("open_date"))
+            obs_restore_after_rebuy(code, open_date)
         except Exception as e:
             log.info("[接回观察] 接回后恢复观察持仓失败：%s" % e)
         STATE["half_rebuy_done"] = True
-        log.info("[接回] 已报买 %s %d 限价%.4f" % (code, qty, limit_px))
+        STATE["half_rebuy_retry_flat"] = False
+        save_intraday_state()
+        log.info("[接回] 已报买 %s %d 限价%.4f 订单号=%s" % (code, qty, limit_px, oid))
         return True
     except Exception as e:
         log.error("[接回] 下单失败：%s" % e)
         return False
+
+
+def cleanup_unfilled_rebuy(context, hm="14:51"):
+    """14:50 之后清理未成交接回：撤单，券商持仓为 0 则移出台账。已成交的不撤。"""
+    if not TRADE_ENABLE:
+        return
+    today = today_str()
+    pos_map = STATE.get("positions") or {}
+    changed = False
+    for code, pos in list(pos_map.items()):
+        if not (pos.get("rebought_half") and str(pos.get("rebuy_day") or "") == today):
+            continue
+        if str(pos.get("rebuy_hm") or "") == str(hm):
+            continue            # 本分钟刚报的接回，先给成交机会
+        amt = held_amount(context, code)
+        if amt is None:
+            continue
+        if amt > 0:
+            continue            # 已成交，不当成未成交
+        oid = pos.get("buy_oid")
+        o = _order_info(oid) if oid else None
+        if _order_filled(o) > 0:
+            continue            # 订单已成，持仓可能尚未回写
+        if oid and _order_live(o):
+            try:
+                cancel_order(o)
+                log.info("[接回 %s] %s 接回买单未成交，已撤单" % (hm, code))
+            except Exception as e:
+                log.error("[接回 %s] 撤销 %s 未成交接回失败：%s" % (hm, code, e))
+                continue
+        pos_map.pop(code, None)
+        _after_ledger_removed(code, unfilled=True)
+        changed = True
+        log.info("[持仓台账 %s] %s 接回未成交，移出台账" % (hm, code))
+    if changed:
+        save_ledger()
+        save_intraday_state()
+
+
+def retry_half_rebuy_after_flat(context, hm):
+    """14:50 因未空仓跳过后，尾盘卖成并确认空仓时再接回一次。"""
+    if not HALF_REBUY_ENABLE or STATE.get("half_rebuy_done"):
+        return False
+    if not STATE.get("half_rebuy_retry_flat"):
+        return False
+    if not _guard():
+        log.info("[接回 %s] 跳过：参数包未就绪或已过期，不新开接回" % hm)
+        return False
+    return try_half_rebuy(context, hm)
 
 
 def task_fusion_slot(context):
@@ -7383,13 +7682,17 @@ def initialize(context):
             load_obs_state()
         except Exception as e:
             log.info("[接回观察] 读回观察状态失败：%s" % e)
+        try:
+            load_intraday_state()
+        except Exception as e:
+            log.info("[启动] 读回盘中状态失败：%s" % e)
     _set_universe()
 
     for _hhmm in FUSION_SCHEDULE_HHMM:
         run_daily(context, task_fusion_slot, time=_hhmm)
     run_daily(context, task_1445, time="14:45")
     run_daily(context, task_1450, time=HALF_REBUY_TIME)
-    STATE["day_bought"] = bool(STATE.get("positions"))
+    _refresh_day_bought()
     if TRADE_ENABLE:
         log.info("[启动·融合] ★ TRADE_ENABLE=True → 会向券商真实下单")
     else:
@@ -7472,7 +7775,11 @@ def _startup_checks(context):
         log.info("[接回观察] 按台账同步观察失败：%s" % e)
 
     _roll_trading_day()
-    STATE["day_bought"] = bool(STATE.get("positions"))
+    try:
+        load_intraday_state()
+    except Exception as e:
+        log.info("[启动] 读回盘中状态失败：%s" % e)
+    _refresh_day_bought()
     try:
         refresh_buy_blocked()
     except Exception as e:
@@ -7489,6 +7796,11 @@ def before_trading_start(context, data=None):
         _sync_sim_day(context)
         _startup_checks(context)
         _roll_trading_day()
+        try:
+            load_intraday_state()
+        except Exception as e:
+            log.info("[盘前] 读回盘中状态失败：%s" % e)
+        _refresh_day_bought()
         rebuilt = ensure_market_params()
         p = STATE.get("params")
         if p and not rebuilt:
@@ -7537,6 +7849,9 @@ def _roll_trading_day():
     STATE["sold_reason_today"] = {}
     STATE["rebuy_meta"] = {}
     STATE["half_rebuy_done"] = False
+    STATE["half_rebuy_retry_flat"] = False
+    STATE["early_gate"] = None
+    STATE["buy_oids"] = {}
     STATE["b_pass_cache"] = {}
     STATE["a_exec_cache"] = {}
     STATE["obs_last_slot"] = None
@@ -7545,8 +7860,10 @@ def _roll_trading_day():
     STATE["_bt_l2_pass_logged"] = {}
     try:
         g.orders = 0
+        g.early_gate = None
     except Exception:
         pass
+    save_intraday_state()
     if prev_day is not None:
         # 策略隔夜常驻：新交易日重读参数文件，再重新拉昨收/均线并合并昨晚落盘的 fund_ratio_yest
         board = load_board_map()
@@ -7721,6 +8038,7 @@ def record_early_gate():
         g.early_gate = (today_str(), passed)
     except Exception:
         pass
+    save_intraday_state()
     return passed
 
 
@@ -7873,7 +8191,10 @@ def task_1450(context):
     except Exception as e:
         log.error("[持仓台账 %s] 清理未成交买单异常：%s" % (hm, e))
     try:
-        try_half_rebuy(context, hm)
+        if not _guard():
+            log.info("[接回 %s] 跳过：参数包未就绪或已过期，不新开接回" % hm)
+        else:
+            try_half_rebuy(context, hm)
     except Exception as e:
         log.error("[接回 %s] 异常：%s" % (hm, e))
 
@@ -7900,6 +8221,14 @@ def handle_data(context, data):
                 STATE["watch_hm"] = cur
                 _sync_sim_day(context)
                 follow_eod_sells(context, cur)
+                try:
+                    cleanup_unfilled_rebuy(context, cur)
+                except Exception as e:
+                    log.error("[接回 %s] 清理未成交接回异常：%s" % (cur, e))
+                try:
+                    retry_half_rebuy_after_flat(context, cur)
+                except Exception as e:
+                    log.error("[接回 %s] 尾盘补接回异常：%s" % (cur, e))
             return
         if tval < 930 or tval >= 1445:
             return
